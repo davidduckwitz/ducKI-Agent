@@ -6,7 +6,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { api } from "../../lib/api";
 import { getScreenShareContext } from "../../lib/screenShareContext";
-import { VOICE_ANSWER_HINT } from "../../lib/voiceAnswerContext";
+import { VOICE_ANSWER_INSTRUCTIONS } from "../../lib/voiceAnswerContext";
 import { useI18n } from "../../lib/i18n";
 import { DynamicCharacter } from "./characters/DynamicCharacter";
 import { ToolResponseDock } from "./ToolResponseCard";
@@ -809,13 +809,14 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       : finalInput;
 
     void sendMessage(
-      contentToSend + (hideTranscript ? getScreenShareContext() + VOICE_ANSWER_HINT : ""),
+      contentToSend + (hideTranscript ? getScreenShareContext() : ""),
       attachments.length > 0 ? attachments : undefined,
       planMode ? "plan" : undefined,
       pluginContext ? finalInput : undefined,
       chatProvider,
       chatModel,
-      visionOnly
+      visionOnly,
+      hideTranscript ? VOICE_ANSWER_INSTRUCTIONS : undefined
     );
     setAttachedFiles([]);
     setAnalyzeImages(false);

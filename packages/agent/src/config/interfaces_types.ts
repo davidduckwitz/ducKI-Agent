@@ -154,6 +154,12 @@ export interface AgentRunOptions {
    */
   systemPromptOverride?: string;
   /**
+   * Client-supplied instructions for this turn only (e.g. the voice workspace's answer format).
+   * Appended to the system prompt; never part of `userInput`, so they are not persisted, not
+   * echoed as the user's words and not graded by reflection/verify as a requirement.
+   */
+  turnInstructions?: string;
+  /**
    * Quiet per-iteration reminders: no run-journal hint, and the getWorkingState block is only
    * appended when it changed since the previous iteration instead of on every call.
    */

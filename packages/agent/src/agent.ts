@@ -3410,7 +3410,14 @@ export class Agent {
     // Soul is the bot's identity (slot #1 in system prompt), like hermes SOUL.md
     const soulContext = this.soul ? `\n\n${this.soul}` : "";
 
-    const runSystemPrompt = options.systemPromptOverride ?? this.systemPrompt;
+    // Client instructions for this turn (voice answer format) live here, not in the user's
+    // text, so they steer the answer without being persisted, echoed or graded as a requirement.
+    const runSystemPrompt =
+      (options.systemPromptOverride ?? this.systemPrompt) +
+      (options.turnInstructions?.trim() ? `
+
+## Instructions for this turn
+${options.turnInstructions.trim()}` : "");
     const baseSystemPrompt =
       soulContext +
       runSystemPrompt +

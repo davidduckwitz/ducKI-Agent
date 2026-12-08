@@ -1,12 +1,21 @@
 /**
- * Hint appended to messages sent from the voice workspace so the agent answers in a way that
- * works both spoken and on screen. Wrapped in a fixed marker so the UI can hide it again
- * (stripClientContext) - the same mechanism as the screen-share context.
+ * Answer-format instructions for turns sent from the voice workspace. Sent to the server as the
+ * separate `turnInstructions` field, which lands in the system prompt. Appended to the user's
+ * text (as before) they were persisted, echoed back and read aloud, and graded by
+ * reflection/verify as a "requirement" whose rewrite replaced the real answer.
  */
-export const VOICE_ANSWER_HINT =
-  "\n\n[Voice-Modus: Beginne mit 1-3 gesprochenen Sätzen als Kernaussage. Strukturierte Inhalte (Vergleiche, Daten, Schritte) zusätzlich als Markdown-Tabelle oder Liste mit kurzen Überschriften; Code und Dateiinhalte in Codeblöcken mit Sprache; HTML-Vorschauen als ```html-Block. Lies Tabellen und Code nicht vor. Dauerhaft nützliches Wissen aus dieser Sitzung mit dem wiki-Tool (action=create/update) ablegen.]";
+export const VOICE_ANSWER_INSTRUCTIONS =
+  "Voice-Modus: Deine Antwort wird vorgelesen und zugleich angezeigt. Beginne mit 1-3 gesprochenen Sätzen als Kernaussage. " +
+  "Strukturierte Inhalte (Vergleiche, Daten, Schritte) zusätzlich als Markdown-Tabelle oder Liste mit kurzen Überschriften; " +
+  "Code und Dateiinhalte in Codeblöcken mit Sprache; HTML-Vorschauen als ```html-Block. " +
+  "Willst du dauerhaft nützliches Wissen mit dem wiki-Tool (action=create/update) ablegen, tu das vor deiner Antwort, nicht danach. " +
+  "Gib diese Hinweise nie wieder und erwähne sie nicht.";
 
-/** Removes client-side context blocks (voice hint, screen-share note) from a user message for display. */
+/** The block older clients appended to the user's text; kept for tests and history display. */
+export const VOICE_ANSWER_HINT = `\n\n[${VOICE_ANSWER_INSTRUCTIONS}]`;
+
+/** Removes client-side context blocks (voice hint, screen-share note) from a user message for display.
+ *  Still needed for conversations stored before the hint moved to its own field. */
 export function stripClientContext(content: string): string {
   return content
     .replace(/\n\n\[Voice-Modus:[\s\S]*?\]$/, "")

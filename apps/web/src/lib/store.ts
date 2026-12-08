@@ -246,7 +246,9 @@ interface AppState {
     model?: string,
     /** "Bildanalyse" toggle: skip skills/tools/planner and analyze the attached image(s)
      *  directly with the user's prompt. No-op server-side unless an image is attached. */
-    visionOnly?: boolean
+    visionOnly?: boolean,
+    /** Instructions for this turn only (voice answer format); reach the system prompt, not the user's text. */
+    turnInstructions?: string
   ) => Promise<void>;
   handleNewChat: () => void;
   stopMessage: () => void;
@@ -913,7 +915,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ socket: null, connected: false });
   },
 
-  sendMessage: async (content: string, attachments?: ChatAttachment[], agentMode?: AgentMode, displayContent?: string, provider?: string, model?: string, visionOnly?: boolean) => {
+  sendMessage: async (content: string, attachments?: ChatAttachment[], agentMode?: AgentMode, displayContent?: string, provider?: string, model?: string, visionOnly?: boolean, turnInstructions?: string) => {
     const { socket, conversationId, sessionChatId, isLoading, reasoningEffort } = get();
     if (!socket || !content.trim() || isLoading) return;
 
@@ -982,6 +984,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         provider,
         model,
         localMessageId: messageId,
+        ...(turnInstructions ? { turnInstructions } : {}),
       });
     } catch (error) {
       const errorText = error instanceof Error ? error.message : String(error);
