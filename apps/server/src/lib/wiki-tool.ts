@@ -6,6 +6,17 @@ function ok(data: unknown): ToolResult {
   return { success: true, data };
 }
 
+/** Distinct note files (chunk suffix stripped), best first, capped - for the voice backdrop. */
+function noteFiles(paths: Array<string | undefined>): string[] {
+  const out: string[] = [];
+  for (const path of paths) {
+    const file = path?.split("#chunk-")[0];
+    if (file && !out.includes(file)) out.push(file);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
 function fail(error: string): ToolResult {
   return { success: false, data: null, error };
 }
@@ -125,6 +136,7 @@ export function createWikiTool(
 
           return ok({
             sourceFile,
+            matchedFiles: noteFiles([sourceFile, ...outgoing.map((l) => l.targetFile ?? undefined), ...incoming.map((l) => l.sourceFile)]),
             folder: folderPath,
             outgoing: outgoing.map((l) => ({ id: l.id, targetRaw: l.targetRaw, targetFile: l.targetFile, origin: l.origin })),
             incoming: incoming.map((l) => ({ id: l.id, sourceFile: l.sourceFile, origin: l.origin })),
@@ -152,6 +164,7 @@ export function createWikiTool(
             });
           }
           return ok({
+            matchedFiles: noteFiles(nodes.map((n) => n.id)),
             nodes: nodes.map((n) => ({
               id: n.id,
               title: n.title,
@@ -178,6 +191,7 @@ export function createWikiTool(
             if (chunks.length === 0) return fail(`Wiki note '${sourceFile}' not found`);
             return ok({
               sourceFile,
+              matchedFiles: [sourceFile],
               title: chunks[0]?.title.replace(/\s*\(chunk \d+\/\d+\)$/, ""),
               status: chunks[0]?.status,
               content: chunks.map((c) => c.content).join("\n\n"),
@@ -192,6 +206,7 @@ export function createWikiTool(
           if (!entry) return fail(`Wiki entry ${id} not found`);
           return ok({
             id: entry.id,
+            matchedFiles: noteFiles([entry.sourcePath]),
             title: entry.title,
             sourcePath: entry.sourcePath,
             status: entry.status,
@@ -222,6 +237,7 @@ export function createWikiTool(
         return ok({
           query,
           count: results.length,
+          matchedFiles: noteFiles(results.map((entry) => entry.sourcePath)),
           results: results.map((entry) => ({
             id: entry.id,
             title: entry.title,

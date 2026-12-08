@@ -6,9 +6,12 @@ import { LabelOverlay } from "./labelOverlay";
 import { MemoryBackdrop, type ProjectedNode } from "./memoryBackdrop";
 import { AudioTexture, OrbLayer } from "./orbLayer";
 import { SynapseScheduler } from "./synapseBolts";
+import { resolveWikiFocus, type WikiFocusRequest } from "./wikiFocus";
 
 export interface VoiceStageHandle {
   setGraph(graph: VoiceMemoryGraph | null): void;
+  /** Turn to / light up what the agent is looking up in the wiki; null resumes the free spin. */
+  setWikiFocus(request: WikiFocusRequest | null): void;
   setLabelMode(mode: VoiceBackdropLabels): void;
   setOrbAnchor(element: HTMLElement | null): void;
   dispose(): void;
@@ -49,6 +52,15 @@ export function createWebGLStage(options: {
   let scheduler: SynapseScheduler | null = null;
   let orbAnchor: HTMLElement | null = null;
   let width = 0, height = 0;
+  let focusRequest: WikiFocusRequest | null = null;
+  /** Bolts to fire at focused notes: all hits once when a result arrives, then the top one periodically. */
+  let strikeBurst = false;
+  let lastStrike = 0;
+  const applyFocus = () => {
+    const resolved = resolveWikiFocus(backdrop.memoryGraph, focusRequest);
+    backdrop.setFocus(resolved);
+    strikeBurst = resolved?.phase === "found";
+  };
 
   const applyQuality = () => {
     renderer.setPixelRatio(Math.min(devicePixelRatio || 1, QUALITY[tier]!.maxPixelRatio));
@@ -103,6 +115,17 @@ export function createWebGLStage(options: {
       if (size > 0 && y + size > 0 && y < height) orbRect = { x, y, width: size, height: size };
     }
     if (orbRect) backdrop.focusOn(orbRect.x + orbRect.width / 2, orbRect.y + orbRect.height / 2);
+    const focused = backdrop.focusedIndices;
+    if (scheduler && focused.length) {
+      if (strikeBurst) {
+        strikeBurst = false;
+        lastStrike = now;
+        for (const index of focused.slice(0, reduced ? 1 : 6)) scheduler.strike(index, now);
+      } else if (!reduced && now - lastStrike > (focusRequest?.phase === "searching" ? 650 : 1100)) {
+        lastStrike = now;
+        scheduler.strike(focused[0]!, now);
+      }
+    }
     backdrop.update(seconds, reduced, features.outputEnergy, scheduler, now, height * renderer.getPixelRatio());
 
     renderer.setScissorTest(false);
@@ -123,7 +146,7 @@ export function createWebGLStage(options: {
     canvas.dataset.quality = String(tier);
     canvas.dataset.discharges = String(scheduler?.discharges.length ?? 0);
 
-    labels.update(now, backdrop.memoryGraph, backdrop.project(width, height, projected), { width, height, avoid: orbRect });
+    labels.update(now, backdrop.memoryGraph, backdrop.project(width, height, projected), { width, height, avoid: orbRect, pinned: focused });
   };
   frame = requestAnimationFrame(render);
 
@@ -132,6 +155,11 @@ export function createWebGLStage(options: {
       backdrop.setGraph(graph);
       scheduler = graph ? new SynapseScheduler(graph, Math.random, MAX_DISCHARGES) : null;
       labels.clear();
+      applyFocus();
+    },
+    setWikiFocus(request) {
+      focusRequest = request;
+      applyFocus();
     },
     setLabelMode(mode) { labels.setMode(mode); },
     setOrbAnchor(element) { orbAnchor = element; },

@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { VoiceMemoryGraph } from "../voiceMemoryGraph";
 import type { SynapseScheduler } from "./synapseBolts";
+import { angleDelta, facingAngle, type ResolvedWikiFocus } from "./wikiFocus";
 
 const STATUS_COLOR: Record<string, string> = {
   approved: "#34d399",
@@ -16,6 +17,11 @@ const BOLT_SEGMENTS = 14;
 const FOV = 45;
 /** One full clockwise turn (seen from above) every ~2.5 minutes. */
 const SPIN_SPEED = (Math.PI * 2) / 150;
+/**
+ * A focused note is turned to the front but ~35° to the right of the centre: dead centre it
+ * would sit right behind the orb (the graph centre is anchored on it) and be hidden.
+ */
+const FOCUS_SIDE_OFFSET = 0.6;
 
 const DEPTH_GLSL = /* glsl */ `
   varying float vFade;
@@ -151,6 +157,11 @@ export class MemoryBackdrop {
   private readonly boltGlow: THREE.Points;
   private readonly boltCapacity: number;
   private readonly tmp = new THREE.Vector3();
+  /** Current spin angle - integrated per frame so the graph can be steered to a note and back. */
+  private angle = 0;
+  private lastSeconds: number | null = null;
+  private focus: ResolvedWikiFocus | null = null;
+  private focusGlow = new Float32Array(0);
 
   constructor(maxDischarges: number) {
     this.camera.position.set(0, 0, 4);
@@ -217,6 +228,9 @@ export class MemoryBackdrop {
     }
     this.nodes = this.edges = this.flashAttribute = null;
     this.graph = graph;
+    // Node indices change with the graph - the stage re-resolves its focus afterwards.
+    this.focus = null;
+    this.focusGlow = new Float32Array(graph?.nodes.length ?? 0);
     if (!graph) return;
 
     const count = graph.nodes.length;
@@ -320,19 +334,59 @@ export class MemoryBackdrop {
     this.common.uDistance.value = distance;
   }
 
+  /**
+   * Steers the network to what the agent is looking up in the wiki: the first index turns
+   * to face the camera, all indices glow (pulsing while still searching). null resumes the
+   * free spin from wherever the graph currently stands.
+   */
+  setFocus(focus: ResolvedWikiFocus | null): void {
+    const count = this.graph?.nodes.length ?? 0;
+    this.focus = focus && focus.indices.some((index) => index < count)
+      ? { phase: focus.phase, indices: focus.indices.filter((index) => index < count) }
+      : null;
+  }
+
+  get focusedIndices(): number[] { return this.focus?.indices ?? []; }
+
   update(seconds: number, reduced: boolean, energy: number, scheduler: SynapseScheduler | null, now: number, heightDevicePx: number): void {
     const t = reduced ? seconds * 0.4 : seconds;
-    this.spin.rotation.y = -t * SPIN_SPEED;
+    const dt = this.lastSeconds === null ? 0 : THREE.MathUtils.clamp(seconds - this.lastSeconds, 0, 0.1);
+    this.lastSeconds = seconds;
+    const target = this.focus ? this.graph?.nodes[this.focus.indices[0]!] : undefined;
+    if (target) {
+      const goal = facingAngle(target.x, target.z) + FOCUS_SIDE_OFFSET;
+      // Reduced motion: jump straight to the note instead of animating the turn.
+      this.angle = reduced ? goal : this.angle + angleDelta(this.angle, goal) * (1 - Math.exp(-dt * 2.4));
+    } else {
+      this.angle -= dt * SPIN_SPEED * (reduced ? 0.4 : 1);
+    }
+    this.spin.rotation.y = this.angle;
     this.tilt.rotation.z = Math.sin(t * 0.05) * 0.04;
     this.dust.rotation.y = -t * SPIN_SPEED * 0.35;
     this.common.uTime.value = t;
     this.common.uEnergy.value = energy;
     this.common.uPixelsPerUnit.value = heightDevicePx / (2 * Math.tan(THREE.MathUtils.degToRad(FOV / 2)));
-    if (this.flashAttribute && scheduler) {
-      (this.flashAttribute.array as Float32Array).set(scheduler.flash.subarray(0, this.flashAttribute.count));
+    this.writeFocusGlow(seconds, reduced);
+    if (this.flashAttribute) {
+      const flash = this.flashAttribute.array as Float32Array;
+      if (scheduler) flash.set(scheduler.flash.subarray(0, this.flashAttribute.count));
+      else flash.fill(0);
+      for (let i = 0; i < flash.length; i++) flash[i] = Math.max(flash[i]!, this.focusGlow[i] ?? 0);
       this.flashAttribute.needsUpdate = true;
     }
     this.writeDischarges(scheduler, now);
+  }
+
+  private writeFocusGlow(seconds: number, reduced: boolean): void {
+    this.focusGlow.fill(0);
+    if (!this.focus) return;
+    const pulse = reduced ? 0.5 : 0.5 + 0.5 * Math.sin(seconds * (this.focus.phase === "searching" ? 6 : 2.2));
+    this.focus.indices.forEach((index, rank) => {
+      if (index >= this.focusGlow.length) return;
+      this.focusGlow[index] = this.focus!.phase === "searching"
+        ? (rank === 0 ? 0.35 + 0.45 * pulse : 0)
+        : (rank === 0 ? 0.85 + 0.15 * pulse : 0.5 + 0.2 * pulse);
+    });
   }
 
   private writeDischarges(scheduler: SynapseScheduler | null, now: number): void {

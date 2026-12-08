@@ -5,6 +5,7 @@ import { useVoiceSettings } from "../../hooks/useVoiceSettings";
 import { buildVoiceMemoryGraph, relaxVoiceMemoryLayout } from "./voiceMemoryGraph";
 import { VoiceAudioFeatures, type VoiceOrbStatus } from "./voice3d/audioFeatures";
 import type { VoiceStageHandle } from "./voice3d/webglStage";
+import { useWikiFocusRequest } from "./useWikiFocusRequest";
 
 /** "loading" while three.js is fetched; "2d" without WebGL2 or after a lost GPU context. */
 export type VoiceStageMode = "loading" | "webgl" | "2d";
@@ -95,6 +96,9 @@ export function VoiceStage({ children }: { children: ReactNode }) {
 
   useEffect(() => { if (mode === "webgl") handleRef.current?.setGraph(graph); }, [graph, mode]);
   useEffect(() => { if (mode === "webgl") handleRef.current?.setLabelMode(labelMode); }, [labelMode, mode]);
+  // The agent's wiki lookups steer the backdrop: turn to the note being searched/read.
+  const wikiFocus = useWikiFocusRequest();
+  useEffect(() => { if (mode === "webgl") handleRef.current?.setWikiFocus(wikiFocus); }, [wikiFocus, mode]);
 
   const setOrbAnchor = useCallback((element: HTMLElement | null) => {
     orbAnchorRef.current = element;
