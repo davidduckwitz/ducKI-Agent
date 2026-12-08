@@ -881,6 +881,11 @@ export const api = {
     reindex: () => request<{ reindexed: boolean; stats: unknown }>("/wiki/reindex", { method: "POST" }),
     approveEntry: (id: number) => request<{ approved: boolean; id: number; status: string }>(`/wiki/entries/${id}/approve`, { method: "POST" }),
     rejectEntry: (id: number) => request<{ rejected: boolean; id: number; status: string }>(`/wiki/entries/${id}/reject`, { method: "POST" }),
+    decideAgentNote: (sourceFile: string, decision: "approve" | "reject") =>
+      request<{ sourceFile: string; status: string }>("/wiki/notes/decision", {
+        method: "POST",
+        body: JSON.stringify({ sourceFile, decision }),
+      }),
     saveConfig: (payload: { enabled?: boolean; sourcePath?: string; autoMemory?: boolean; autoApprove?: boolean; maxFileSizeKb?: number; intervalMs?: number; chunkSizeChars?: number; chunkOverlapChars?: number }) =>
       request<{ saved: boolean }>("/wiki/config", {
         method: "PUT",

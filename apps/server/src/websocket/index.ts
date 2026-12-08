@@ -1,7 +1,7 @@
 import { isReasoningEffort, type ReasoningEffort } from "@ducki/shared";
 import { randomUUID } from "crypto";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import type { Server as SocketIOServer } from "socket.io";
 import type { Agent, AgentRunEvent } from "@ducki/agent";
 import type { DatabaseService } from "@ducki/database";
@@ -25,9 +25,19 @@ import {
 import { shouldRetryAgentRun } from "../lib/agent-retry.js";
 import { deriveConversationTitle } from "../lib/conversation-title.js";
 import { getScreenshotStorageManager } from "../lib/screenshot-storage.js";
-import { browserTool, shellTool, CODING_WORKSPACE_ROOT } from "@ducki/tools";
+import { browserTool, shellTool, CODING_WORKSPACE_ROOT, SHARED_WORKSPACE_ROOT } from "@ducki/tools";
 import { wrapTools } from "../lib/tool-wrapper.js";
 import { createScreenShareSession } from "../lib/screen-share.js";
+
+/** Shared-workspace-relative form of a tool's file path (for /api/shared/read in the UI), or undefined. */
+function toSharedWorkspacePath(path: unknown): string | undefined {
+  if (typeof path !== "string" || !path.trim()) return undefined;
+  const abs = resolve(SHARED_WORKSPACE_ROOT, path);
+  const norm = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
+  if (!norm(abs).startsWith(norm(SHARED_WORKSPACE_ROOT + sep))) return undefined;
+  return relative(SHARED_WORKSPACE_ROOT, abs).replaceAll("\\", "/");
+}
+
 
 /**
  * Coding-area chats prepend a "[CODING_CONTEXT]\nproject=<slug>\n…" block to every
@@ -573,6 +583,9 @@ export function setupWebSocket(
                     error: (event.data as any)?.error,
                     summary: (event.data as any)?.summary,
                     disposition: (event.data as any)?.disposition,
+                    path: (event.data as any)?.path,
+                    details: (event.data as any)?.details,
+                    sharedPath: toSharedWorkspacePath((event.data as any)?.path ?? (event.data as any)?.details?.path),
                   },
                 });
               }

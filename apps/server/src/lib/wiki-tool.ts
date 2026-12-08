@@ -30,18 +30,18 @@ export function createWikiTool(
   return {
     name: "wiki",
     description:
-      "Search the internal LLM wiki (knowledge base) for existing project knowledge, conventions, docs and previously learned facts. Use this BEFORE answering from general knowledge whenever the question touches internal or project-specific information.",
+      "Search the internal LLM wiki (knowledge base) for existing project knowledge, conventions, docs and previously learned facts. Use this BEFORE answering from general knowledge whenever the question touches internal or project-specific information. Also store durable, reusable knowledge learned in a session (decisions, how-tos, fixes, user preferences) with action=create - search first and use action=update instead of creating duplicates.",
     definition: {
       name: "wiki",
-      description: "Search and inspect the internal LLM wiki knowledge base.",
+      description: "Search, inspect and write the internal LLM wiki knowledge base.",
       parameters: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["search", "get", "status", "links", "expand"],
+            enum: ["search", "get", "status", "links", "expand", "create", "update"],
             description:
-              "search=find entries by query, get=read one entry in full, status=service state, links=list incoming/outgoing wikilinks for a source file (needs sourceFile), expand=spreading-activation traversal of the link graph from a query or seedIds (deeper, bounded neighborhood lookup - use after search, not instead of it)",
+              "create=store a new markdown note (title+content; header/frontmatter is generated for you - do NOT write frontmatter), update=rewrite an existing note with the same title (content starting with '+' appends instead), search=find entries by query, get=read one entry in full, status=service state, links=list incoming/outgoing wikilinks for a source file (needs sourceFile), expand=spreading-activation traversal of the link graph from a query or seedIds (deeper, bounded neighborhood lookup - use after search, not instead of it)",
           },
           query: { type: "string", description: "Search query (required for action=search; also usable as the seed for action=expand)" },
           id: { type: "number", description: "Numeric entry id for action=get (alternative to sourceFile)" },
@@ -57,6 +57,16 @@ export function createWikiTool(
           maxHops: { type: "number", description: "action=expand only: max hops to traverse (default 2, hard cap 3)" },
           maxNodes: { type: "number", description: "action=expand only: max nodes to return (default 12, hard cap 25)" },
           limit: { type: "number", description: "Max results for search (default 5)" },
+          title: { type: "string", description: "create/update: note title (becomes the filename and the H1)" },
+          content: {
+            type: "string",
+            description: "create/update: markdown body - structured with ## headings, lists, code blocks; link other notes as [[Title]]. No frontmatter.",
+          },
+          folder: { type: "string", description: "create/update: optional subfolder, e.g. 'projekte/ducki' or 'howto'" },
+          tags: { type: "array", items: { type: "string" }, description: "create/update: 2-6 lowercase topic tags" },
+          aliases: { type: "array", items: { type: "string" }, description: "create/update: alternative names for linking" },
+          related: { type: "array", items: { type: "string" }, description: "create/update: titles of related notes, appended as [[wikilinks]]" },
+          summary: { type: "string", description: "create/update: one-sentence summary for the index" },
           includeCandidates: {
             type: "boolean",
             description: "Also return unmoderated 'candidate' entries. Mark them as preliminary when used.",
@@ -72,6 +82,29 @@ export function createWikiTool(
       const action = String(input["action"] ?? "search").toLowerCase();
 
       try {
+        if (action === "create" || action === "update") {
+          const list = (key: string) => (Array.isArray(input[key]) ? (input[key] as unknown[]).map(String) : undefined);
+          const result = await wiki.writeAgentNote(
+            {
+              title: String(input["title"] ?? ""),
+              content: String(input["content"] ?? ""),
+              folder: typeof input["folder"] === "string" ? input["folder"] : undefined,
+              tags: list("tags"),
+              aliases: list("aliases"),
+              related: list("related"),
+              summary: typeof input["summary"] === "string" ? input["summary"] : undefined,
+            },
+            action
+          );
+          return ok({
+            ...result,
+            wikiNote: true,
+            note: result.indexed
+              ? "Saved. The user can reject it within 10 seconds; otherwise it is approved automatically."
+              : "Saved as file, but the wiki indexer is disabled (WIKI_ENABLED=false) - the note is not searchable until it is enabled.",
+          });
+        }
+
         if (action === "status") {
           return ok(wiki.getStats());
         }

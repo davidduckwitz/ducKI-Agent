@@ -5,7 +5,7 @@ import { getScreenShareContext, setScreenShareContext } from "../../lib/screenSh
 import { onVoiceEndRequested } from "../../lib/voiceCaptureBus";
 
 type Frame = { screenshot: string; format: "jpeg"; width: number; height: number; timestamp: string };
-export function ScreenSharePanel() {
+export function ScreenSharePanel({ compact = false }: { compact?: boolean } = {}) {
   const socket = useAppStore((s) => s.socket);
   const loading = useAppStore((s) => s.isLoading);
   const [mode, setMode] = useState<"display" | "desktop" | null>(null);
@@ -107,21 +107,21 @@ export function ScreenSharePanel() {
     void useAppStore.getState().sendMessage("Analysiere den aktuell freigegebenen Bildschirm und erkläre mir, was du siehst." + getScreenShareContext());
   };
   return (
-    <div className="w-full max-w-xl rounded-2xl border border-white/10 bg-white/[0.025] p-4 text-left">
+    <div className={compact ? "w-full rounded-2xl border border-white/10 bg-slate-950/60 p-3 text-left backdrop-blur-md" : "w-full max-w-xl rounded-2xl border border-white/10 bg-white/[0.025] p-4 text-left"}>
       <div className="flex flex-wrap items-center gap-2">
         <Monitor className="h-4 w-4 text-cyan-300" />
-        <span className="flex-1 text-sm font-medium text-slate-200">{mode ? control ? "Desktop · Steuerung aktiv" : "Bildschirm · Nur ansehen" : "Gemeinsam auf den Bildschirm schauen"}</span>
+        <span className={`flex-1 font-medium text-slate-200 ${compact ? "text-xs" : "text-sm"}`}>{mode ? control ? "Desktop · Steuerung aktiv" : "Bildschirm · Nur ansehen" : compact ? "Bildschirm teilen" : "Gemeinsam auf den Bildschirm schauen"}</span>
         {mode && <button type="button" onClick={stop} className="rounded-lg bg-red-500/15 px-3 py-2 text-xs text-red-300"><MonitorOff className="mr-1 inline h-3 w-3" />Freigabe beenden</button>}
       </div>
-      <video ref={videoRef} muted autoPlay playsInline className={mode === "display" ? "mt-3 max-h-48 w-full rounded-lg bg-black object-contain" : "hidden"} />
+      <video ref={videoRef} muted autoPlay playsInline className={mode === "display" ? `mt-3 ${compact ? "max-h-32" : "max-h-48"} w-full rounded-lg bg-black object-contain` : "hidden"} />
       {preview && <img src={preview} alt="Freigegebener Windows-Desktop, zuletzt aufgenommenes Bild" className="mt-3 max-h-48 w-full rounded-lg object-contain" />}
-      <div className="mt-3 flex flex-wrap gap-2">
+      <div className={`mt-3 flex gap-2 ${compact ? "flex-col" : "flex-wrap"}`}>
         {!mode && <button type="button" disabled={pending} onClick={() => void configure("display")} className="rounded-lg border border-white/15 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">{pending ? "Wird verbunden …" : "Fenster / Bildschirm teilen"}</button>}
         {!mode && available && <button type="button" disabled={pending} onClick={() => void configure("desktop")} className="rounded-lg border border-white/15 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Windows-Desktop verbinden</button>}
         {mode === "desktop" && <button type="button" disabled={pending} aria-pressed={control} onClick={() => void configure("desktop", !control)} className={`rounded-lg px-3 py-2 text-xs ${control ? "bg-amber-500/20 text-amber-200" : "bg-cyan-500/15 text-cyan-200"}`}><MousePointer2 className="mr-1 inline h-3 w-3" />{control ? "Steuerung entziehen" : "Maus und Tastatur erlauben"}</button>}
         {mode && <button type="button" disabled={loading || pending} onClick={analyse} className="rounded-lg bg-white/10 px-3 py-2 text-xs text-white disabled:opacity-40"><ScanEye className="mr-1 inline h-3 w-3" />Bildschirm analysieren</button>}
       </div>
-      <p className="mt-3 text-xs leading-relaxed text-slate-500">{mode === "desktop" ? "Alle Monitore dieses Windows-PCs. Der Agent holt bei Bedarf aktuelle Bilder. Freigabe gilt für dieses Gespräch." : mode ? "Der Agent kann aktuelle Bilder des ausgewählten Fensters abrufen. Für Maus und Tastatur verbinde den Windows-Desktop." : "Teile ein Fenster zur Analyse oder verbinde diesen Windows-PC, um auch Browser und Apps bedienen zu lassen."}</p>
+      <p className={`mt-3 text-xs leading-relaxed text-slate-500 ${compact ? "hidden xl:block" : ""}`}>{mode === "desktop" ? "Alle Monitore dieses Windows-PCs. Der Agent holt bei Bedarf aktuelle Bilder. Freigabe gilt für dieses Gespräch." : mode ? "Der Agent kann aktuelle Bilder des ausgewählten Fensters abrufen. Für Maus und Tastatur verbinde den Windows-Desktop." : "Teile ein Fenster zur Analyse oder verbinde diesen Windows-PC, um auch Browser und Apps bedienen zu lassen."}</p>
       {activity && <p role="status" className="mt-2 text-xs text-cyan-300">Agent greift auf den Bildschirm zu: {activity}</p>}
       {error && <p role="alert" className="mt-2 text-xs text-red-300">{error}</p>}
     </div>

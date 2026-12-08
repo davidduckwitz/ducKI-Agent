@@ -8,6 +8,7 @@ import { BrowserPreview } from "./BrowserPreview";
 import { ToolImagePreview } from "./ToolImagePreview";
 import { ChecklistView, type ChecklistItemView } from "./ChecklistView";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { stripClientContext } from "../../lib/voiceAnswerContext";
 import { ReasoningDisplay } from "./ReasoningDisplay";
 import { ThinkBlockDisplay } from "./ThinkBlockDisplay";
 import { VoicePlayback } from "./VoicePlayback";
@@ -526,7 +527,7 @@ export function MessageRow({
             isUser ? "whitespace-pre-wrap bg-muted text-foreground" : "border border-border bg-card text-foreground"
           }`}
         >
-          {isUser ? msg.content : <MarkdownMessage content={msg.content} />}
+          {isUser ? stripClientContext(msg.content) : <MarkdownMessage content={msg.content} />}
         </div>
       </div>
     );

@@ -287,6 +287,28 @@ wikiRouter.delete("/links/:id", async (req, res, next) => {
   }
 });
 
+// Decision on a note the agent wrote via the wiki tool (voice/chat chip: confirm or discard).
+// Without a decision the service approves it automatically after 10 seconds.
+wikiRouter.post("/notes/decision", async (req, res, next) => {
+  try {
+    const wiki = req.app.locals["wikiService"] as LlmWikiService | undefined;
+    if (!wiki) {
+      res.status(503).json(createApiError("Wiki service unavailable"));
+      return;
+    }
+    const body = (req.body ?? {}) as { sourceFile?: unknown; decision?: unknown };
+    const sourceFile = typeof body.sourceFile === "string" ? body.sourceFile.trim() : "";
+    const decision = body.decision === "reject" ? "reject" : body.decision === "approve" ? "approve" : null;
+    if (!sourceFile || !decision) {
+      res.status(400).json(createApiError("sourceFile and decision (approve|reject) are required"));
+      return;
+    }
+    res.json(createApiResponse(await wiki.decideAgentNote(sourceFile, decision)));
+  } catch (error) {
+    next(error);
+  }
+});
+
 wikiRouter.post("/entries/:id/reject", async (req, res, next) => {
   try {
     const db = req.app.locals["db"] as DatabaseService;

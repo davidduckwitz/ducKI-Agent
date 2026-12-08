@@ -19,7 +19,7 @@ export const SIDEBAR_DEFAULT_WIDTH = 240;
 export const APP_SIDEBAR_MIN_WIDTH = 320;
 export const APP_SIDEBAR_MAX_WIDTH = 900;
 export const APP_SIDEBAR_DEFAULT_WIDTH = 440;
-export type AppSidebarTool = "apps" | "browser" | "terminal";
+export type AppSidebarTool = "apps" | "browser" | "terminal" | "shell";
 
 interface UiState {
   /** Rail mode: sidebar shrinks to an icon strip. */
@@ -45,6 +45,12 @@ interface UiState {
   appSidebarTool: AppSidebarTool;
   /** Transient navigation command consumed by the shared BrowserTool. */
   browserNavigationRequest: { url: string; nonce: number } | null;
+  /** Transient request to select an agent browser session in the sidebar (tool chip click). */
+  browserFocusRequest: { sessionId?: string; nonce: number } | null;
+  /** Shared-workspace file shown in the global preview modal (transient). */
+  filePreview: { path: string; title?: string } | null;
+  /** Shell-tab entry to scroll to/highlight (tool-call id, transient). */
+  shellFocusId: string | null;
 
   codingAgentOpen: boolean;
   codingAgentWidth: number;
@@ -76,6 +82,10 @@ interface UiState {
   setAppSidebarWidth: (width: number) => void;
   setAppSidebarTool: (tool: AppSidebarTool) => void;
   openBrowserUrl: (url: string) => void;
+  focusBrowserSession: (sessionId?: string) => void;
+  openFilePreview: (path: string, title?: string) => void;
+  closeFilePreview: () => void;
+  focusShellEntry: (id: string | null) => void;
   setCodingAgentOpen: (open: boolean) => void;
   setCodingAgentWidth: (width: number) => void;
   setCodingAgentTab: (tab: CodingAgentTab) => void;
@@ -100,6 +110,9 @@ export const useUiStore = create<UiState>()(
       appSidebarWidth: APP_SIDEBAR_DEFAULT_WIDTH,
       appSidebarTool: "apps",
       browserNavigationRequest: null,
+      browserFocusRequest: null,
+      filePreview: null,
+      shellFocusId: null,
       codingAgentOpen: true,
       codingAgentWidth: 380,
       codingAgentTab: "chat",
@@ -159,6 +172,15 @@ export const useUiStore = create<UiState>()(
         browserNavigationRequest: { url, nonce: (state.browserNavigationRequest?.nonce ?? 0) + 1 },
       })),
 
+      focusBrowserSession: (sessionId) => set((state) => ({
+        appSidebarTool: "browser",
+        appSidebarOpen: true,
+        browserFocusRequest: { sessionId, nonce: (state.browserFocusRequest?.nonce ?? 0) + 1 },
+      })),
+      openFilePreview: (path, title) => set({ filePreview: { path, title } }),
+      closeFilePreview: () => set({ filePreview: null }),
+      focusShellEntry: (shellFocusId) => set(shellFocusId ? { shellFocusId, appSidebarTool: "shell", appSidebarOpen: true } : { shellFocusId }),
+
       setCodingAgentOpen: (codingAgentOpen) => set({ codingAgentOpen }),
       setCodingAgentWidth: (width) =>
         set({ codingAgentWidth: Math.min(Math.max(Math.round(width), CODING_AGENT_MIN_WIDTH), CODING_AGENT_MAX_WIDTH) }),
@@ -176,7 +198,14 @@ export const useUiStore = create<UiState>()(
       name: "ducki.ui.v1",
       version: 1,
       // The mobile drawer must never come back open on reload - it would cover the app.
-      partialize: ({ mobileNavOpen: _ignored, browserNavigationRequest: _browserNavigationRequest, ...rest }) => rest,
+      partialize: ({
+        mobileNavOpen: _ignored,
+        browserNavigationRequest: _browserNavigationRequest,
+        browserFocusRequest: _browserFocusRequest,
+        filePreview: _filePreview,
+        shellFocusId: _shellFocusId,
+        ...rest
+      }) => rest,
     }
   )
 );

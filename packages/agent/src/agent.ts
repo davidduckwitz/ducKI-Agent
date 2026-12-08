@@ -1,4 +1,5 @@
 import { jsonrepair } from "jsonrepair";
+import { compactToolInput, compactToolResult } from "./tool-ui-payload.js";
 import type { LLMProvider } from "@ducki/providers";
 import { isProviderConnectionError, isAbortError, withReasoningEffort, resolveReasoningEffort } from "@ducki/providers";
 import type { LLMMessage, ToolResult, LLMContent, ToolCall } from "@ducki/shared";
@@ -5862,6 +5863,8 @@ export class Agent {
         inputKeys: Object.keys(c.input),
         callId: callIds[index],
       })),
+      // Bounded copy of each call's input (url, path, command, ...) for live UI rows.
+      inputs: toolCalls.map((c) => compactToolInput(c.input)),
     });
 
     // Build execution plan respecting dependencies
@@ -6470,6 +6473,9 @@ export class Agent {
           dataKeys: resultData ? Object.keys(resultData) : undefined,
           ...(typeof resultData?.["path"] === "string" ? { path: resultData["path"] } : {}),
           ...(typeof resultData?.["checkpointSha"] === "string" ? { checkpointSha: resultData["checkpointSha"] } : {}),
+          // Bounded primitive fields of the result (stdout tail, url, wiki note, ...) for the
+          // voice tool chips and the sidebar's Shell tab - never file contents or images.
+          details: compactToolResult(resultData),
         });
       }
 

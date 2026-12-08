@@ -1,3 +1,4 @@
+import { useLocation } from "react-router-dom";
 import { useState, useEffect, useMemo } from "react";
 import { ChevronDown, ChevronUp, X, Zap } from "lucide-react";
 import type { ToolCallRecord } from "../../lib/store";
@@ -11,7 +12,14 @@ interface ToolActivityLoggerProps {
 /** How long the popup lingers after the last tool call has settled. */
 const AUTO_HIDE_DELAY = 5000;
 
-export function ToolActivityLogger({ toolCalls, onRemoveCall }: ToolActivityLoggerProps) {
+export function ToolActivityLogger(props: ToolActivityLoggerProps) {
+  // The voice workspace has its own tool chips on the right edge; the popup would duplicate them.
+  const { pathname } = useLocation();
+  if (/\/audio\/?$/.test(pathname)) return null;
+  return <ToolActivityLoggerPopup {...props} />;
+}
+
+function ToolActivityLoggerPopup({ toolCalls, onRemoveCall }: ToolActivityLoggerProps) {
   const [isOpen, setIsOpen] = useState(true);
   const [isVisible, setIsVisible] = useState(true);
 

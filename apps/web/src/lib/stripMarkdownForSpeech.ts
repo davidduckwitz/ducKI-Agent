@@ -5,7 +5,12 @@
  */
 export function stripMarkdownForSpeech(text: string): string {
   return text
+    .replace(/```html?\b[\s\S]*?```/gi, " HTML-Vorschau, siehe Bildschirm. ") // html fences
     .replace(/```[\s\S]*?```/g, " Code-Block. ") // fenced code -> spoken placeholder
+    // GFM table (header row + divider + rows) -> one spoken placeholder instead of every cell.
+    .replace(/^[^\n]*\|[^\n]*\n[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*(?:\n[^\n]*\|[^\n]*)*/gm, " Tabelle, siehe Bildschirm. ")
+    // Raw HTML block -> placeholder.
+    .replace(/^\s*<(table|div|section|article|details|svg|ul|ol)\b[\s\S]*?(?:\n[ \t]*\n|$(?![\s\S]))/gim, " HTML-Inhalt, siehe Bildschirm. ")
     .replace(/`([^`]+)`/g, "$1") // inline code
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1") // images -> alt text
     .replace(/\[([^\]]+)\]\(([^)]*)\)/g, "$1") // links -> link text

@@ -160,6 +160,8 @@ export interface ToolCallRecord {
   };
   tabId?: string;
   conversationId?: number; // Link to chat conversation - allows per-chat filtering
+  /** Timestamp of the tool_result event (for durations in the Shell tab / chips). */
+  completedAt?: string;
 }
 
 /** Upper bound on the retained tool-call history. Only the last two are ever displayed. */
@@ -824,8 +826,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // Tool call tracking
     socket.on("tool:call_started", (data: { timestamp: string; conversationId?: number; data?: Record<string, unknown> }) => {
       if (!belongsToActiveConversation(data.conversationId)) return;
-      const toolData = data.data as { count?: number; tools?: string[]; summaries?: string[]; callIds?: string[] } | undefined;
+      const toolData = data.data as { count?: number; tools?: string[]; summaries?: string[]; callIds?: string[]; inputs?: Array<Record<string, unknown>> } | undefined;
       const tools = toolData?.tools ?? [];
+      const inputs = toolData?.inputs ?? [];
       const summaries = toolData?.summaries ?? [];
       const callIds = toolData?.callIds ?? [];
 
@@ -841,7 +844,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           toolName: tools[i] ?? "unknown",
           timestamp: data.timestamp,
           status: "executing",
-          input: { summary: summaries[i], toolName: tools[i] },
+          input: { ...(inputs[i] ?? {}), summary: summaries[i], toolName: tools[i] },
+          action: typeof inputs[i]?.["action"] === "string" ? (inputs[i]?.["action"] as string) : undefined,
           conversationId: data.conversationId,
         };
         get().addToolCall(toolCall);
@@ -850,7 +854,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     socket.on("tool:call_completed", (data: { timestamp: string; conversationId?: number; data?: Record<string, unknown> }) => {
       if (!belongsToActiveConversation(data.conversationId)) return;
-      const toolData = data.data as { toolName?: string; callId?: string; success?: boolean; error?: string; summary?: string; disposition?: string } | undefined;
+      const toolData = data.data as { toolName?: string; callId?: string; success?: boolean; error?: string; summary?: string; disposition?: string; path?: string; sharedPath?: string; details?: Record<string, unknown> } | undefined;
       const toolName = toolData?.toolName ?? "unknown";
       const callId = toolData?.callId;
 
@@ -877,8 +881,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().updateToolCall(toolCall.id, {
           status: toolData?.success ? "completed" : "failed",
           result: toolData?.success
-            ? { success: true, output: toolData.summary }
-            : { success: false, error: toolData?.error ?? "Unknown error" },
+            ? {
+                success: true,
+                output: toolData.summary,
+                data: {
+                  ...(toolData.path ? { path: toolData.path } : {}),
+                  ...(toolData.details ?? {}),
+                  ...(toolData.sharedPath ? { sharedPath: toolData.sharedPath } : {}),
+                },
+              }
+            : { success: false, error: toolData?.error ?? "Unknown error", data: toolData?.details },
+          completedAt: data.timestamp,
         });
       } else {
         // Log when tool call is not found (helps debug missing responses)

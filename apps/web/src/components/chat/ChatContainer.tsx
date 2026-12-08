@@ -6,6 +6,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { api } from "../../lib/api";
 import { getScreenShareContext } from "../../lib/screenShareContext";
+import { VOICE_ANSWER_HINT } from "../../lib/voiceAnswerContext";
 import { useI18n } from "../../lib/i18n";
 import { DynamicCharacter } from "./characters/DynamicCharacter";
 import { ToolResponseDock } from "./ToolResponseCard";
@@ -793,7 +794,7 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       : finalInput;
 
     void sendMessage(
-      contentToSend + (hideTranscript ? getScreenShareContext() : ""),
+      contentToSend + (hideTranscript ? getScreenShareContext() + VOICE_ANSWER_HINT : ""),
       attachments.length > 0 ? attachments : undefined,
       planMode ? "plan" : undefined,
       pluginContext ? finalInput : undefined,
@@ -1113,14 +1114,18 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
         {/* Composer area - live tool progress sits directly above the input */}
         <div className="shrink-0 px-3 pb-3 sm:px-6">
           <div className={`mx-auto w-full ${contentWidth} space-y-2`}>
+            {/* The voice workspace shows tool activity as its own chips on the right edge - keep
+                this mounted there (it maintains runningTools) but visually hidden. */}
             {conversationId && socket && (
-              <ToolEventsDisplay
-                conversationId={conversationId.toString()}
-                socket={socket}
-                onToolExecutionComplete={(summary) => {
-                  setToolSummaries((prev) => [...prev, { id: summary.id, events: summary.events }]);
-                }}
-              />
+              <div className={hideTranscript ? "hidden" : undefined}>
+                <ToolEventsDisplay
+                  conversationId={conversationId.toString()}
+                  socket={socket}
+                  onToolExecutionComplete={(summary) => {
+                    setToolSummaries((prev) => [...prev, { id: summary.id, events: summary.events }]);
+                  }}
+                />
+              </div>
             )}
 
             <ChatComposer
@@ -1154,7 +1159,8 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       )}
 
       {/* Tool Response Dock - only show tool calls for current conversation */}
-      {showToolDock && toolCalls.length > 0 && (
+      {/* (hidden in the voice workspace, which shows its own tool chips) */}
+      {showToolDock && !hideTranscript && toolCalls.length > 0 && (
         <ToolResponseDock
           toolCalls={toolCalls.filter(call => call.conversationId === conversationId)}
           onRemove={removeToolCall}

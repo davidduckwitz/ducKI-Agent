@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import type { DatabaseService, LlmWikiEntrySelect } from "@ducki/database";
 import type { Logger } from "@ducki/logger";
 import { buildMatchSnippet, scoreKeywordRelevance, tokenizeText } from "@ducki/shared";
@@ -94,6 +94,106 @@ function listFilesRecursive(root: string): string[] {
     if (entry.isFile()) out.push(abs);
   }
   return out;
+}
+
+
+/** Input for an agent-authored wiki note (wiki tool action=create/update). */
+export interface WikiNoteInput {
+  title: string;
+  content: string;
+  folder?: string;
+  tags?: string[];
+  aliases?: string[];
+  related?: string[];
+  summary?: string;
+  session?: string | number;
+}
+
+export interface WikiNoteWriteResult {
+  sourceFile: string;
+  /** Path relative to the shared workspace root (for /api/shared/read and file chips). */
+  sharedPath: string;
+  title: string;
+  created: boolean;
+  indexed: boolean;
+  /** ISO time at which the note is approved automatically unless the user rejects it. */
+  autoApproveAt: string;
+}
+
+/** Delay after which an agent-written note counts as confirmed if the user does nothing. */
+export const AGENT_NOTE_AUTO_APPROVE_MS = 10_000;
+
+/** Filename-safe slug for a note title (keeps umlauts readable as ae/oe/ue/ss). */
+export function slugifyWikiTitle(title: string): string {
+  const slug = title
+    .trim()
+    .toLowerCase()
+    .replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss")
+    .normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return slug || "notiz";
+}
+
+function yamlString(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ")}"`;
+}
+
+function cleanList(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  for (const raw of values) {
+    const value = String(raw ?? "").trim();
+    if (value && !out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
+/** Tags normalised for frontmatter; `befehl`/`command` are refused for agent-written notes. */
+export function sanitizeAgentNoteTags(tags: unknown): string[] {
+  return cleanList(tags)
+    .map((tag) => tag.replace(/^#/, "").replace(/\s+/g, "-").toLowerCase())
+    .filter((tag) => tag && !COMMAND_TAGS.has(tag));
+}
+
+/**
+ * Builds the full markdown file for an agent note: a deterministic YAML header (the model never
+ * writes frontmatter itself, so the indexer can always parse it), an H1 title, the body and a
+ * "Verwandt" section of [[wikilinks]] for the related notes.
+ */
+export function buildWikiNoteMarkdown(
+  input: WikiNoteInput,
+  dates: { created: string; updated: string }
+): string {
+  const title = input.title.trim();
+  const tags = sanitizeAgentNoteTags(input.tags);
+  const aliases = cleanList(input.aliases);
+  const related = cleanList(input.related).map((r) => r.replace(/^\[\[|\]\]$/g, ""));
+  const lines = ["---", `title: ${yamlString(title)}`];
+  if (aliases.length) lines.push(`aliases: [${aliases.map(yamlString).join(", ")}]`);
+  lines.push(`tags: [${tags.join(", ")}]`);
+  lines.push(`created: ${dates.created}`, `updated: ${dates.updated}`, "source: agent-session");
+  if (input.session !== undefined && String(input.session).trim()) lines.push(`session: ${yamlString(String(input.session))}`);
+  if (input.summary?.trim()) lines.push(`summary: ${yamlString(input.summary.trim())}`);
+  lines.push("---", "");
+
+  // Drop a frontmatter block or a duplicate H1 the model may have written anyway.
+  let body = input.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
+  const h1 = /^#\s+(.+)\r?\n?/.exec(body);
+  if (h1 && h1[1]?.trim().toLowerCase() === title.toLowerCase()) body = body.slice(h1[0].length).trim();
+
+  lines.push(`# ${title}`, "", body);
+  const missing = related.filter((r) => !body.includes(`[[${r}`));
+  if (missing.length) lines.push("", "## Verwandt", "", ...missing.map((r) => `- [[${r}]]`));
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function extractFrontmatterValue(content: string, key: string): string | undefined {
+  const block = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1];
+  if (!block) return undefined;
+  const match = new RegExp(`^${key}:\\s*(.+)$`, "m").exec(block);
+  return match?.[1]?.trim().replace(/^"|"$/g, "");
 }
 
 /**
@@ -380,6 +480,10 @@ export class LlmWikiService {
     updatedAt: new Date().toISOString(),
   };
 
+  /** Decision state of notes the agent wrote this run (sourceFile -> status). */
+  private readonly agentNoteStatus = new Map<string, "pending" | "approved">();
+  private readonly agentNoteTimers = new Map<string, NodeJS.Timeout>();
+
   constructor(private readonly db: DatabaseService, private readonly logger: Logger) {}
 
   async start(): Promise<void> {
@@ -534,7 +638,8 @@ export class LlmWikiService {
           continue;
         }
 
-        const status = autoApprove ? "approved" : "candidate";
+        const forced = this.agentNoteStatus.get(rel);
+        const status = autoApprove || forced === "approved" ? "approved" : "candidate";
         for (let idx = 0; idx < chunks.length; idx += 1) {
           const chunk = chunks[idx] ?? "";
           const sourcePath = `${basePrefix}${idx + 1}`;
@@ -707,6 +812,107 @@ export class LlmWikiService {
     }
 
     return spreadActivation(notes, edges, seeds, { maxHops: options.maxHops, maxNodes: options.maxNodes });
+  }
+
+  /** Runs an ingest, waiting (bounded) for a concurrently running one to finish first. */
+  private async ingestAfterIdle(): Promise<void> {
+    for (let i = 0; i < 50 && this.running; i += 1) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    await this.ingestNow();
+  }
+
+  private resolveNotePath(root: string, folder: string | undefined, title: string): { abs: string; rel: string } {
+    const cleanFolder = (folder ?? "")
+      .replaceAll("\\", "/")
+      .split("/")
+      .map((part) => part.trim())
+      .filter((part) => part && part !== "." && part !== "..")
+      .join("/");
+    const abs = resolve(root, cleanFolder, `${slugifyWikiTitle(title)}.md`);
+    if (abs !== root && !abs.startsWith(root + sep)) throw new Error("Wiki path escapes the wiki root");
+    return { abs, rel: relative(root, abs).replaceAll("\\", "/") };
+  }
+
+  /**
+   * Writes an agent-authored note. `mode=create` refuses to overwrite an existing note (the agent
+   * must search first and use update); `mode=update` keeps the original `created:` date. The note
+   * is indexed as candidate and auto-approved after AGENT_NOTE_AUTO_APPROVE_MS unless the user
+   * rejects it via decideAgentNote() in the meantime.
+   */
+  async writeAgentNote(input: WikiNoteInput, mode: "create" | "update"): Promise<WikiNoteWriteResult> {
+    const title = input.title?.trim();
+    if (!title) throw new Error("wiki: 'title' is required");
+    if (!input.content?.trim()) throw new Error("wiki: 'content' is required");
+    const root = await this.resolveWikiRoot();
+    if (!existsSync(root)) mkdirSync(root, { recursive: true });
+    const { abs, rel } = this.resolveNotePath(root, input.folder, title);
+    const exists = existsSync(abs);
+    if (mode === "create" && exists) {
+      throw new Error(`Wiki note '${rel}' already exists - use action=update to extend it`);
+    }
+    if (mode === "update" && !exists) {
+      throw new Error(`Wiki note '${rel}' does not exist - use action=create`);
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    let content = input.content;
+    if (mode === "update" && input.content.trim().startsWith("+")) {
+      // "+..." appends to the previous body instead of replacing it.
+      const previous = readFileSync(abs, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").replace(/^#\s+.+\r?\n?/, "").replace(/\n## Verwandt[\s\S]*$/, "");
+      content = `${previous.trim()}\n\n${input.content.trim().slice(1).trim()}`;
+    }
+    const created = exists ? extractFrontmatterValue(readFileSync(abs, "utf8"), "created") ?? today : today;
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, buildWikiNoteMarkdown({ ...input, title, content }, { created, updated: today }), "utf8");
+
+    this.agentNoteStatus.set(rel, "pending");
+    const existingTimer = this.agentNoteTimers.get(rel);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      void this.decideAgentNote(rel, "approve").catch((error) =>
+        this.logger.warn("Auto-approve of agent wiki note failed", { sourceFile: rel, error: String(error) })
+      );
+    }, AGENT_NOTE_AUTO_APPROVE_MS);
+    timer.unref?.();
+    this.agentNoteTimers.set(rel, timer);
+
+    const enabled = await this.isEnabled();
+    if (enabled) await this.ingestAfterIdle();
+
+    return {
+      sourceFile: rel,
+      sharedPath: relative(SHARED_WORKSPACE_ROOT, abs).replaceAll("\\", "/"),
+      title,
+      created: !exists,
+      indexed: enabled,
+      autoApproveAt: new Date(Date.now() + AGENT_NOTE_AUTO_APPROVE_MS).toISOString(),
+    };
+  }
+
+  /** User decision on an agent note: approve (index as approved) or reject (delete the file). */
+  async decideAgentNote(sourceFile: string, decision: "approve" | "reject"): Promise<{ sourceFile: string; status: string }> {
+    const timer = this.agentNoteTimers.get(sourceFile);
+    if (timer) clearTimeout(timer);
+    this.agentNoteTimers.delete(sourceFile);
+    const root = await this.resolveWikiRoot();
+    const { abs } = { abs: resolve(root, sourceFile) };
+    if (!abs.startsWith(root + sep)) throw new Error("Invalid wiki note path");
+
+    if (decision === "reject") {
+      this.agentNoteStatus.delete(sourceFile);
+      if (existsSync(abs)) unlinkSync(abs);
+      if (await this.isEnabled()) await this.ingestAfterIdle();
+      return { sourceFile, status: "rejected" };
+    }
+
+    this.agentNoteStatus.set(sourceFile, "approved");
+    const entries = await this.db.listLlmWikiEntries(3000);
+    const chunks = entries.filter((e) => e.sourcePath.startsWith(`${sourceFile}#chunk-`));
+    for (const chunk of chunks) {
+      if (chunk.status !== "approved") await this.setEntryStatus(chunk.id, "approved");
+    }
+    return { sourceFile, status: "approved" };
   }
 
   async setEntryStatus(id: number, status: "approved" | "rejected"): Promise<{ id: number; status: string }> {
