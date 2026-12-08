@@ -1,11 +1,11 @@
 {
-  "version": "1.0.23",
-  "notes": "UI ToolCall Fixes - Boxen werden nach 5 Sekunden ausgeblendet",
-  "pub_date": "2026-11-04T14:17:04Z",
+  "version": "1.0.24",
+  "notes": "STT/TTS: defekte Python-Umgebung wird beim Einrichten automatisch neu erstellt | TTS-Ausgaben überlappen nicht mehr",
+  "pub_date": "2026-11-25T19:42:23Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOGZ1TnhBcm1WZGo2K3R4TnNKQ2NmdFJaWE1uQWZDM2NaVFh4a0xxVlJMbFdZUGRza0RrbVFNV3B4cXBEZUxIV3hUSnRjVDFRVlFXaExyMFl5ZXprRndzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkzODAxODI0CWZpbGU6RHVjS0kgTm9kZV8xLjAuMjNfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4yMwpzdWRDU3ZHemQ3RWwwVStZN2xWRjVXQTFyaG10c2N3R05oVWFKeXhVbkNFb3hTTkJnZGhSMnp2czBXUTRLK0RDaUJCNEdCZ01PWkdXYW1ESGRBRnZEQT09Cg==",
-      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.23_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFNDaTVqSmxacWJKbGVLTFNZdUFwWVAzL1lYbzhPdVdiaEFOeklKWnRzOUhPZFVUQkJGUHlWalN0OEd5QlpOSFJzTlFweXJnbDRBTEd5WGJTdDM4NHc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NjM1NzQzCWZpbGU6RHVjS0kgTm9kZV8xLjAuMjRfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4yNApxZmI3bFNEeWhGRnpBNnY0MFVKV3Y5amIzcGNsQWZqbnl4WkRWMVoxV0xZZGU5eS9VWkw0TUV3SVNHbHpLY1N3ck9KSnIwZjFENFZ5a1A5bFc0dGJEZz09Cg==",
+      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.24_x64-setup.exe"
     }
   }
 }
