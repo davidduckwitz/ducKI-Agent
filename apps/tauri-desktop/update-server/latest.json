@@ -1,11 +1,11 @@
 {
-  "version": "1.0.26",
-  "notes": "Voice-Modus: Der Wiki-Graph im Hintergrund dreht sich zu den Notizen, die der Agent gerade sucht oder liest, und hebt die Treffer hervor",
-  "pub_date": "2026-12-08T16:34:46Z",
+  "version": "1.0.27",
+  "notes": "Wiki-Hintergrund im Sprachmodus mit der Maus erkunden: Drehen, Zoomen, Infokarte, Klick oeffnet Notiz, Suche, Filter, Farben nach Status/Ordner/Alter, Agent zu einer Notiz fragen.",
+  "pub_date": "2026-12-08T17:37:40Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFJwRE5RSkRRcnVHR25Vd3NSNzRBSHg3Vzh1U0NzcGh2SGlZTnBrZDdWaGxjb2NBODAxMEpwVFV0bzdBMXd0V3VpcCtzaG5ZZUJoQWF6NkJrTHkzV1FrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQ3Njg2CWZpbGU6RHVjS0kgTm9kZV8xLjAuMjZfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4yNgozWEFNNzdKbUkrdlYxcVNvcmRodkU3RWprOTBwM1BSK3lWNm1uRkFjRlI3STBNRUJzeWlCM2g4QWxBem82U3UxWlpwMy9KYzlHRWFsTGdBWnM2akVDQT09Cg==",
-      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.26_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOGJyMm43dkRoTlcxK0R2clVsSisxMXN1M0lSQ1FWZGxmbzN5UFlCT1ZuSnAvbmFZQ01IMjY0b1dMbXhmdFEyVkJRTVUrVWp2UjRTSWFSL0xyQS9JclFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzUxNDYwCWZpbGU6RHVjS0kgTm9kZV8xLjAuMjdfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4yNwpPVUVPUjBzOWNRSlBKREprMm9FME11SjYyc2xxNUhnUmZ4ZmpxR2ltdWl5LzkzNWVyVkdIVkpsa09GNUo2TzlEQXRSTklLTURUOUF0RDlpMEVCR2VDZz09Cg==",
+      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.27_x64-setup.exe"
     }
   }
 }
