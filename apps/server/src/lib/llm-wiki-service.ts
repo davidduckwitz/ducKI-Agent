@@ -241,6 +241,8 @@ export interface WikiNoteNode {
   status: string;
   tags: string[];
   kind?: "note" | "folder";
+  /** Newest updatedAt of the note's chunks (ISO) - drives the "age" colouring of the voice backdrop. */
+  updatedAt?: string;
 }
 
 export interface FolderStructureEdge {
@@ -310,13 +312,19 @@ export function aggregateWikiNotes(entries: LlmWikiEntrySelect[]): WikiNoteNode[
       meta = {};
     }
     const sourceFile = typeof meta["sourceFile"] === "string" ? (meta["sourceFile"] as string) : entry.sourcePath.split("#chunk-")[0];
-    if (!sourceFile || byFile.has(sourceFile)) continue;
+    if (!sourceFile) continue;
+    const existing = byFile.get(sourceFile);
+    if (existing) {
+      if (entry.updatedAt && (!existing.updatedAt || entry.updatedAt > existing.updatedAt)) existing.updatedAt = entry.updatedAt;
+      continue;
+    }
     byFile.set(sourceFile, {
       id: sourceFile,
       title: titleForSourceFile(sourceFile),
       status: entry.status,
       tags: Array.isArray(meta["tags"]) ? (meta["tags"] as string[]) : [],
       kind: "note",
+      ...(entry.updatedAt ? { updatedAt: entry.updatedAt } : {}),
     });
   }
   return Array.from(byFile.values());

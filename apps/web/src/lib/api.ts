@@ -893,7 +893,7 @@ export const api = {
       }),
     graph: (options: { previews?: boolean } = {}) =>
       request<{
-        nodes: Array<{ id: string; title: string; status: string; tags: string[]; degree: number; kind?: "note" | "folder"; preview?: string }>;
+        nodes: Array<{ id: string; title: string; status: string; tags: string[]; degree: number; kind?: "note" | "folder"; preview?: string; updatedAt?: string }>;
         edges: Array<{ id: number | string; source: string; target: string; origin: "parsed" | "manual" | "folder"; resolved: boolean }>;
       }>(options.previews ? "/wiki/graph?previews=1" : "/wiki/graph"),
     createLink: (sourceFile: string, targetFile: string) =>

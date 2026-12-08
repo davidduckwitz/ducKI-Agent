@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChatContainer } from "../chat/ChatContainer";
 import { VoiceOrb } from "./VoiceOrb";
 import { VoiceStage } from "./VoiceStage";
+import { VoiceGraphControls } from "./VoiceGraphControls";
 import { VoiceToolChips } from "./VoiceToolChips";
 import { VoiceReplyPanel } from "./VoiceReplyPanel";
 import { requestVoiceToggle, requestVoiceEnd, interruptVoiceReply, onVoiceCaptureStarted, onVoiceCaptureStopped, getWakeWordState, onWakeWordStateChanged } from "../../lib/voiceCaptureBus";
@@ -109,21 +110,22 @@ export function AudioWorkspace() {
   // along the right edge; text input pinned to the bottom. Below lg everything stacks: reply first, then chips, then screen share.
   return (
     <VoiceStage>
-      <div className="flex h-full min-h-0 flex-col">
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto px-4 pt-4 lg:grid-cols-[minmax(12rem,15rem)_minmax(0,1fr)_minmax(14rem,19rem)] lg:overflow-hidden">
-          <aside className="order-3 min-h-0 lg:order-1 lg:overflow-y-auto">
+      <div data-stage-bg className="flex h-full min-h-0 flex-col">
+        <div data-stage-bg className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto px-4 pt-4 lg:grid-cols-[minmax(12rem,15rem)_minmax(0,1fr)_minmax(14rem,19rem)] lg:overflow-hidden">
+          <aside data-stage-bg className="order-3 flex min-h-0 flex-col gap-3 lg:order-1 lg:overflow-y-auto lg:pb-4">
             <ScreenSharePanel compact />
+            <VoiceGraphControls />
           </aside>
 
-          <main className="order-1 flex min-h-[60vh] min-w-0 flex-col items-center gap-3 lg:order-2 lg:min-h-0">
-            <div className="flex shrink-0 flex-col items-center gap-1 pt-8">
+          <main data-stage-bg className="order-1 flex min-h-[60vh] min-w-0 flex-col items-center gap-3 lg:order-2 lg:min-h-0">
+            <div data-stage-bg className="flex shrink-0 flex-col items-center gap-1 pt-8">
               <button type="button" aria-label={listening || wakeState !== "off" ? "Mikrofon pausieren" : "Sprachgespräch starten"} aria-pressed={listening || wakeState !== "off"} onClick={() => requestVoiceToggle()} className="cursor-pointer rounded-full border-0 bg-transparent p-0 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400">
                 <VoiceOrb size={240} />
               </button>
               <p className="max-w-md text-center text-sm text-slate-300">{statusText}</p>
             </div>
             <VoiceReplyPanel />
-            <div className="flex shrink-0 items-center justify-center gap-3 pb-3">
+            <div data-stage-bg className="flex shrink-0 items-center justify-center gap-3 pb-3">
               <button
                 type="button"
                 onClick={() => setWakeWord({ wakeWordEnabled: !wakeWordEnabled })}
@@ -151,7 +153,7 @@ export function AudioWorkspace() {
             </div>
           </main>
 
-          <aside className="order-2 min-h-0 lg:order-3 lg:overflow-y-auto lg:pb-4" aria-label="Tool-Aktivität">
+          <aside data-stage-bg className="order-2 min-h-0 lg:order-3 lg:overflow-y-auto lg:pb-4" aria-label="Tool-Aktivität">
             <VoiceToolChips />
           </aside>
         </div>

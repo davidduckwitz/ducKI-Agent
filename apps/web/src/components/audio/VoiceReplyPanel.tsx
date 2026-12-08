@@ -34,7 +34,7 @@ export function VoiceReplyPanel() {
 
   if (!text && !isLoading) {
     return (
-      <div className="flex flex-1 items-center justify-center text-center text-base text-slate-500">
+      <div data-stage-bg className="flex flex-1 items-center justify-center text-center text-base text-slate-500">
         Die Antwort des Agenten erscheint hier – mit Tabellen, Code und Dateien.
       </div>
     );

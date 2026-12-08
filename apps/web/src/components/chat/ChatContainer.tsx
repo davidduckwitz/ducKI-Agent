@@ -736,6 +736,21 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       reader.readAsDataURL(file);
     });
 
+  // Other surfaces (e.g. the voice backdrop's "Agent fragen") hand a prompt to the chat via
+  // a window event: `send: true` sends it right away, otherwise it only fills the composer.
+  const handleSendRef = useRef<(input: string) => Promise<boolean>>(async () => false);
+  useEffect(() => {
+    const onCompose = (event: Event) => {
+      const detail = (event as CustomEvent<{ text?: string; send?: boolean }>).detail;
+      const text = detail?.text?.trim();
+      if (!text) return;
+      if (detail.send) void handleSendRef.current(text);
+      else setComposerDraft({ value: text, revision: Date.now() });
+    };
+    window.addEventListener("ducki:compose", onCompose);
+    return () => window.removeEventListener("ducki:compose", onCompose);
+  }, []);
+
   const handleSend = async (input: string): Promise<boolean> => {
     if ((!input.trim() && attachedFiles.length === 0) || isLoading || uploading) return false;
 
@@ -883,6 +898,7 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
 
   const contentWidth = compactMode ? "max-w-3xl" : "max-w-4xl";
 
+  handleSendRef.current = handleSend;
   return (
     <div className="flex h-full min-h-0 flex-col lg:flex-row">
       {!hideTranscript && (

@@ -6,6 +6,7 @@ export interface WikiMemoryNode {
   degree: number;
   kind?: "note" | "folder";
   preview?: string;
+  updatedAt?: string;
 }
 
 export interface WikiMemoryEdge {

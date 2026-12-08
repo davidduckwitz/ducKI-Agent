@@ -90,14 +90,19 @@ export class SynapseScheduler {
    * A bolt that ends AT `target` (arriving from one of its neighbours) - used to point at
    * a wiki note the agent is looking up. No-op for an unlinked note.
    */
-  strike(target: number, now: number): void {
+  strike(target: number, now: number, source?: number): void {
     if (this.discharges.length >= this.maxDischarges) return;
     const options = this.graph.incident[target] ?? [];
     if (!options.length) {
       this.flash[target] = 1;
       return;
     }
-    const edgeIndex = options[Math.floor(this.random() * options.length)]!;
+    // Prefer the link coming from `source` (e.g. the selected note out to its neighbours).
+    const direct = source === undefined ? undefined : options.find((edge) => {
+      const e = this.graph.edges[edge]!;
+      return (e.source === source && e.target === target) || (e.target === source && e.source === target);
+    });
+    const edgeIndex = direct ?? options[Math.floor(this.random() * options.length)]!;
     const edge = this.graph.edges[edgeIndex]!;
     const from = edge.source === target ? edge.target : edge.source;
     const travel = 140 + this.random() * 120;
