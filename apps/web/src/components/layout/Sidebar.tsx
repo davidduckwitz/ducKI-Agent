@@ -96,7 +96,8 @@ export function Sidebar({
     // Clear chat state and reset for a fresh conversation
     useAppStore.getState().clearChat();
     setConversationId(undefined);
-    navigate("/chat");
+    // In the voice workspace a new chat starts there too instead of dropping back to text chat.
+    navigate(location.pathname.startsWith("/audio") ? "/audio" : "/chat");
   };
 
   // On mobile the sidebar is a drawer over the content: no rail mode, no resize handle,

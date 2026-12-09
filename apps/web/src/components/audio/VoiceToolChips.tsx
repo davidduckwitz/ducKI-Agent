@@ -5,6 +5,7 @@ import { useUiStore } from "../../lib/uiStore";
 import { api } from "../../lib/api";
 import { presentToolCall, type ToolPresentation } from "../../lib/toolPresentation";
 import { toastManager as toast } from "../../lib/toast";
+import { groupToolCalls } from "./voiceToolChipGroups";
 
 const MAX_CHIPS = 6;
 const WIKI_CONFIRM_MS = 10_000;
@@ -70,7 +71,7 @@ function WikiNoteActions({ call, view }: { call: ToolCallRecord; view: ToolPrese
   );
 }
 
-function ToolChip({ call, onDismiss }: { call: ToolCallRecord; onDismiss: () => void }) {
+function ToolChip({ call, count = 1, onDismiss }: { call: ToolCallRecord; count?: number; onDismiss: () => void }) {
   const view = presentToolCall(call);
   const Icon = view.icon;
   const ui = useUiStore.getState;
@@ -104,6 +105,7 @@ function ToolChip({ call, onDismiss }: { call: ToolCallRecord; onDismiss: () => 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-400">
             <span className="truncate">{view.title}</span>
+            {count > 1 && <span className="shrink-0 rounded bg-white/10 px-1 text-[10px] normal-case tracking-normal text-slate-300" title={`${count} Änderungen an dieser Datei`}>{count}×</span>}
             {running ? <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-300" /> : failed ? <X className="h-3 w-3 shrink-0 text-red-300" /> : <Check className="h-3 w-3 shrink-0 text-emerald-300" />}
           </div>
           {view.detail && <div className={`truncate text-[13px] text-slate-100 ${view.kind === "shell" ? "font-mono text-[12px]" : ""}`} title={view.detail}>{view.detail}</div>}
@@ -136,7 +138,7 @@ export function VoiceToolChips() {
   const toolCalls = useAppStore((s) => s.toolCalls);
   const followedBrowserCalls = useRef(new Set<string>());
   const [, setDismissVersion] = useState(0);
-  const visible = toolCalls.filter((c) => !dismissedChips.has(c.id)).slice(-MAX_CHIPS).reverse();
+  const visible = groupToolCalls(toolCalls.filter((c) => !dismissedChips.has(c.id))).slice(-MAX_CHIPS).reverse();
   const dismiss = (ids: string[]) => {
     ids.forEach((id) => dismissedChips.add(id));
     setDismissVersion((v) => v + 1);
@@ -161,7 +163,7 @@ export function VoiceToolChips() {
           Alle schließen
         </button>
       )}
-      {visible.map((call) => <ToolChip key={call.id} call={call} onDismiss={() => dismiss([call.id])} />)}
+      {visible.map((group) => <ToolChip key={group.key} call={group.call} count={group.ids.length} onDismiss={() => dismiss(group.ids)} />)}
     </div>
   );
 }
