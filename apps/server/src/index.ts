@@ -911,9 +911,16 @@ async function bootstrap(): Promise<void> {
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
-bootstrap().catch((error) => {
-	logger.error("Failed to start server", {
-		error: error instanceof Error ? error.message : String(error),
+// The desktop build bundles the browser tool into this file, and the tool forks its worker from
+// its own module path - i.e. THIS file, with --browser-worker. Without this guard the worker
+// booted a second full server (DB, plugins, TTS autostart, cron), failed to bind the port that
+// the real server holds, and exited after the listen retries (~5 s), taking every browser
+// session with it: the sidebar preview died on the first click or scroll after that.
+if (!process.argv.includes("--browser-worker")) {
+	bootstrap().catch((error) => {
+		logger.error("Failed to start server", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		process.exit(1);
 	});
-	process.exit(1);
-});
+}
