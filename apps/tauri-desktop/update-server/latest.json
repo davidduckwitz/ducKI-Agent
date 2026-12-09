@@ -1,11 +1,11 @@
 {
-  "version": "1.0.31",
-  "notes": "Bildschirmfreigabe: Agent bedient Windows-Apps ueber deren Bedienelemente statt per Pixel-Klick (ohne die Maus zu bewegen); neue Komponente agent-desktop unter Einstellungen > Komponenten",
-  "pub_date": "2026-12-09T12:14:00Z",
+  "version": "1.0.32",
+  "notes": "Browser-Vorschau: Sessions brechen nicht mehr nach ein paar Sekunden ab (Browser-Worker startete faelschlich einen zweiten Server)",
+  "pub_date": "2026-12-09T12:37:41Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFFVQll2S1hPYXB1WURzSUxRREFpMHdKWk5mUWlVM0duY2VuYjV0dEV6dnNnR2pXUXZkVG9hTWVzV0VJeHFGOEJyendscnhCMFVWY0U0TFpNWWpzQWc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODE4NDQwCWZpbGU6RHVjS0kgTm9kZV8xLjAuMzFfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zMQpwRzJDU29GL2w0WXhGVUVpWGs4SlRkaGkrajBuMFVBdWlqd1o4WjdhVWZUeFpEQVAwTnJIWU51SHJUb1R1UVVRYnRwa0liY0FnTE1OUEcxMTNvOVdDQT09Cg==",
-      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.31_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOGRHS3V3L1RRcUl1NURDd0tVN2grbkJQZEFaV3pYVS8vdC9tdnFGVkl4OHB4dDZ2VytidVZGR1IzN3FQMmJ5R0kxc2RpYUdlUDhraUYveGw2VXlHUkFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODE5ODYwCWZpbGU6RHVjS0kgTm9kZV8xLjAuMzJfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zMgpxYWhkL2ZqVDJuek9nZm5kOTlNdGlqRm45eXY1SS9va0RqNlJ6QkVFY3lxY2FKNTB2R2tRY0o3TUE5YWlHU01TTEZRcS96YzdmVmlxczFDR0NheG1Ddz09Cg==",
+      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.32_x64-setup.exe"
     }
   }
 }
