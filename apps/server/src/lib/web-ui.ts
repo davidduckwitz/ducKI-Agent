@@ -46,6 +46,49 @@ export function buildWebUiCsp(scriptHashes: string[] = []): string {
 /** Paths that belong to the server, never to the SPA fallback. */
 const SERVER_PATH = /^\/(api|socket\.io|ws|health|dashboard)(\/|$)/;
 
+/**
+ * Path prefix of a reverse proxy in front of us, from Home Assistant Ingress's X-Ingress-Path
+ * (e.g. "/api/hassio_ingress/<token>"). Only a plain absolute path is accepted - it ends up in
+ * HTML, so anything that could break out of an attribute or name another origin is ignored.
+ */
+export function ingressBasePath(header: string | string[] | undefined): string {
+  const value = (Array.isArray(header) ? header[0] : header)?.trim() ?? "";
+  if (!/^\/(?!\/)[A-Za-z0-9._~\-/]*$/.test(value)) return "";
+  return value.replace(/\/+$/, "");
+}
+
+/**
+ * index.html for one request: a <base> so a build with relative asset URLs (vite --base=./, the
+ * Docker/Home Assistant build) loads its chunks from below the proxy prefix even on deep routes,
+ * and a <meta> the client reads to prefix its API, socket and router paths
+ * (apps/web/src/lib/backendUrl.ts appBasePath). A build with absolute "/assets/..." URLs is
+ * unaffected by <base>, so the same server works with every build.
+ */
+export function renderIndexHtml(html: string, basePath: string): string {
+  return injectIntoHead(html, `<base href="${basePath}/"><meta name="ducki-base-path" content="${basePath}">`);
+}
+
+/**
+ * For plugin pages (iframes) behind a proxy prefix. Plugin HTML/JS commonly calls absolute
+ * "/api/plugins/..." URLs, which miss the prefix and hit the proxy's own /api. This shim, put
+ * first into the page's <head>, prefixes same-origin "/api/" requests made through fetch, XHR
+ * and EventSource. Plain <img src="/api/..."> in plugin markup is not covered.
+ */
+export function ingressShimScript(basePath: string): string {
+  const prefix = JSON.stringify(basePath);
+  return `<script>(function(p){function fix(u){return typeof u==="string"&&u.indexOf("/api/")===0&&u.indexOf(p+"/")!==0?p+u:u}` +
+    `function abs(u){var x=new URL(u,location.href);if(x.origin!==location.origin)return null;var n=fix(x.pathname);return n===x.pathname?null:n+x.search+x.hash}` +
+    `var f=window.fetch;window.fetch=function(i,o){try{if(typeof i==="string"){var a=abs(i);if(a)i=a}else if(i instanceof URL){var b=abs(i.href);if(b)i=b}else if(i instanceof Request){var c=abs(i.url);if(c)i=new Request(c,i)}}catch(e){}return f.call(this,i,o)};` +
+    `var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{var a=abs(String(u));if(a)arguments[1]=a}catch(e){}return x.apply(this,arguments)};` +
+    `if(window.EventSource){var E=window.EventSource;var S=function(u,c){var a=null;try{a=abs(String(u))}catch(e){}return new E(a||u,c)};S.prototype=E.prototype;window.EventSource=S}` +
+    `})(${prefix})</script>`;
+}
+
+/** Inserts `snippet` right after <head> (or at the very start when the page has none). */
+export function injectIntoHead(html: string, snippet: string): string {
+  return /<head[^>]*>/i.test(html) ? html.replace(/<head([^>]*)>/i, `<head$1>${snippet}`) : snippet + html;
+}
+
 export function findWebUiDir(): string | undefined {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -69,13 +112,21 @@ export function registerWebUi(app: express.Express): string | undefined {
   const dir = findWebUiDir();
   if (!dir) return undefined;
   const indexHtml = join(dir, "index.html");
-  const WEB_UI_CSP = buildWebUiCsp(inlineScriptHashes(readFileSync(indexHtml, "utf8")));
+  const indexSource = readFileSync(indexHtml, "utf8");
+  const WEB_UI_CSP = buildWebUiCsp(inlineScriptHashes(indexSource));
+  const sendIndex = (req: express.Request, res: express.Response) => {
+    res.setHeader("Content-Security-Policy", WEB_UI_CSP);
+    res.setHeader("Cache-Control", "no-cache");
+    res.type("html").send(renderIndexHtml(indexSource, ingressBasePath(req.headers["x-ingress-path"])));
+  };
 
   const withCsp: express.RequestHandler = (_req, res, next) => {
     res.setHeader("Content-Security-Policy", WEB_UI_CSP);
     next();
   };
 
+  // "/" and "/index.html" must go through sendIndex too (the per-request <base>), not static.
+  app.get(["/", "/index.html"], (req, res, next) => (req.accepts("html") ? sendIndex(req, res) : next()));
   app.use(withCsp, express.static(dir, {
     index: false,
     setHeaders(res, filePath) {
@@ -89,9 +140,7 @@ export function registerWebUi(app: express.Express): string | undefined {
   // SPA fallback: client-side routes (/audio, /chat, ...) all load index.html.
   app.get(/.*/, (req, res, next) => {
     if (SERVER_PATH.test(req.path) || !req.accepts("html")) return next();
-    res.setHeader("Content-Security-Policy", WEB_UI_CSP);
-    res.setHeader("Cache-Control", "no-cache");
-    res.sendFile(indexHtml);
+    sendIndex(req, res);
   });
   return dir;
 }

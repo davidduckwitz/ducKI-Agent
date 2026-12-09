@@ -28,6 +28,25 @@ const SETTING_PREFIX = "setting:";
 const SECRET_PREFIX = "secret:";
 const SECRET_MASK = "***";
 
+/**
+ * Host-provided fallbacks for settings the user has not set, as JSON in DUCKI_PLUGIN_DEFAULTS:
+ * `{"<plugin>": {"<key>": "<value>"}}`. Used by a hosting environment that already knows the
+ * answer - the Home Assistant add-on hands the homeassistant plugin its Supervisor URL and token
+ * this way, so it works without the user creating a long-lived token. A value the user stored
+ * always wins; nothing here is ever written to the plugin's database.
+ */
+function hostDefault(name: string, key: string): string | undefined {
+  const raw = process.env["DUCKI_PLUGIN_DEFAULTS"];
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, Record<string, unknown> | undefined>;
+    const value = parsed?.[name]?.[key];
+    return value === undefined || value === null || value === "" ? undefined : String(value);
+  } catch {
+    return undefined;
+  }
+}
+
 function isSecret(spec: PluginSettingSpecLike): boolean {
   return spec.type === "secret";
 }
@@ -57,10 +76,10 @@ export async function getPluginSettings(
   for (const spec of specs) {
     if (isSecret(spec)) {
       const stored = await db.get(`${SECRET_PREFIX}${spec.key}`);
-      out[spec.key] = stored ? SECRET_MASK : null;
+      out[spec.key] = stored || hostDefault(name, spec.key) ? SECRET_MASK : null;
       continue;
     }
-    const stored = await db.get(`${SETTING_PREFIX}${spec.key}`);
+    const stored = await db.get(`${SETTING_PREFIX}${spec.key}`) ?? hostDefault(name, spec.key);
     out[spec.key] = stored !== undefined ? coerce(spec, stored) : spec.default ?? null;
   }
   return out;
@@ -121,9 +140,13 @@ export async function getPluginRuntimeConfig(
           // leave unset
         }
       }
+      if (secrets[spec.key] === undefined) {
+        const fallback = hostDefault(name, spec.key);
+        if (fallback !== undefined) secrets[spec.key] = fallback;
+      }
       continue;
     }
-    const stored = await db.get(`${SETTING_PREFIX}${spec.key}`);
+    const stored = await db.get(`${SETTING_PREFIX}${spec.key}`) ?? hostDefault(name, spec.key);
     settings[spec.key] = stored !== undefined ? coerce(spec, stored) : spec.default;
   }
   return { settings, secrets };

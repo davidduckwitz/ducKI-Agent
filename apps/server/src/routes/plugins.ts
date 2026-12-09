@@ -13,6 +13,7 @@ import { SHARED_WORKSPACE_ROOT } from "@ducki/tools";
 import type { DatabaseService } from "@ducki/database";
 import { getPluginSettings, setPluginSetting } from "@ducki/database";
 import { agentRegistry } from "../lib/agent-registry.js";
+import { ingressBasePath, ingressShimScript, injectIntoHead } from "../lib/web-ui.js";
 import { registerCodingRun, unregisterCodingRun } from "../lib/coding-run-registry.js";
 import {
   PluginBuilderSpecSchema,
@@ -511,6 +512,13 @@ async function servePluginPage(
   // Plugin pages are edited in place and served straight from disk; never let the browser/iframe
   // hold a stale copy (that would hide fresh UI like new buttons after a plugin update).
   res.setHeader("Cache-Control", "no-store, must-revalidate");
+  // Behind a proxy prefix (HA Ingress) plugin HTML gets a shim that prefixes its absolute
+  // "/api/..." calls - see ingressShimScript. Without the header the file is streamed untouched.
+  const basePath = ingressBasePath(req.headers["x-ingress-path"]);
+  if (basePath && ext === ".html") {
+    res.send(injectIntoHead(readFileSync(target, "utf8"), ingressShimScript(basePath)));
+    return;
+  }
   // Stream statt komplettem readFileSync: UI-Dateien können groß sein (Bundles, Assets).
   createReadStream(target).on("error", (err) => {
     console.error(`Error streaming plugin UI file: ${err}`);

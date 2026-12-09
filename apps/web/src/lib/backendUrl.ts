@@ -42,6 +42,33 @@ export function desktopInjectedPort(): number | undefined {
   return typeof port === "number" && Number.isInteger(port) && port > 0 ? port : undefined;
 }
 
+let cachedBasePath: string | undefined;
+
+/**
+ * Path prefix a reverse proxy serves the app under, e.g. Home Assistant Ingress
+ * ("/api/hassio_ingress/<token>"). The server announces it per request in
+ * <meta name="ducki-base-path"> (see apps/server/src/lib/web-ui.ts); "" when served at the root.
+ * Every same-origin URL the app builds (REST, Socket.IO, audio WS, router) must sit below it.
+ */
+export function appBasePath(): string {
+  if (cachedBasePath !== undefined) return cachedBasePath;
+  let value = "";
+  if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+    const content = document.querySelector('meta[name="ducki-base-path"]')?.getAttribute("content") ?? "";
+    // Only a plain absolute path - never an origin or a protocol-relative "//host".
+    if (/^\/(?!\/)[^\s"'<>]*$/.test(content)) value = content.replace(/\/+$/, "");
+  }
+  cachedBasePath = value;
+  return value;
+}
+
+/** Basename for React Router: the proxy prefix, else Vite's base (e.g. "/web/"), else "/". */
+export function routerBasename(viteBase: string): string {
+  const prefix = appBasePath();
+  if (prefix) return prefix;
+  return viteBase.startsWith("/") ? viteBase.replace(/\/$/, "") || "/" : "/";
+}
+
 function desktopLocalPort(config: BackendConfig): number {
   return desktopInjectedPort() ?? config.port ?? DEFAULT_PORT;
 }
@@ -93,7 +120,13 @@ export function getApiBaseUrl(config: BackendConfig = readBackendConfig()): stri
   if (isDesktopApp()) {
     return `http://127.0.0.1:${desktopLocalPort(config)}/api`;
   }
-  return "/api";
+  return `${appBasePath()}/api`;
+}
+
+/** Socket.IO path: below the proxy prefix when there is one, unless talking to another origin. */
+export function getSocketPath(config: BackendConfig = readBackendConfig()): string {
+  if ((config.type === "remote" && config.url) || isDesktopApp()) return "/socket.io";
+  return `${appBasePath()}/socket.io`;
 }
 
 /**
@@ -168,7 +201,10 @@ export function getHealthUrl(config: BackendConfig = readBackendConfig()): strin
  * needs a full ws(s):// URL rather than socket.io's "origin or undefined" contract.
  */
 export function getAudioStreamWsUrl(config: BackendConfig = readBackendConfig()): string {
-  const origin = getSocketUrl(config) ?? (typeof window !== "undefined" ? window.location.origin : "http://localhost:3001");
+  const explicit = getSocketUrl(config);
+  const origin = explicit ?? (typeof window !== "undefined" ? window.location.origin : "http://localhost:3001");
   const wsOrigin = origin.replace(/^http/, "ws");
-  return `${wsOrigin}/ws/audio-stream`;
+  // The page's own origin may sit behind a path-prefixing proxy (HA Ingress).
+  const prefix = explicit ? "" : appBasePath();
+  return `${wsOrigin}${prefix}/ws/audio-stream`;
 }

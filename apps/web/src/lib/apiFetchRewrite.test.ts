@@ -36,6 +36,16 @@ describe("resolveApiUrl", () => {
     expect(resolveApiUrl("https://cdn.example.com/api/x", ORIGIN, "http://127.0.0.1:3001/api")).toBeNull();
   });
 
+  it("prefixes plain /api calls with a proxy prefix (HA Ingress) exactly once", () => {
+    const base = "/api/hassio_ingress/abc123/api";
+    expect(resolveApiUrl("/api/skills?x=1", ORIGIN, base)).toBe("/api/hassio_ingress/abc123/api/skills?x=1");
+    // Built from getApiBaseUrl() already - must not be prefixed a second time.
+    expect(resolveApiUrl("/api/hassio_ingress/abc123/api/skills", ORIGIN, base)).toBeNull();
+    expect(resolveApiUrl(`${ORIGIN}/api/hassio_ingress/abc123/api`, ORIGIN, base)).toBeNull();
+    // Static files below the prefix are not API calls either.
+    expect(resolveApiUrl("/api/hassio_ingress/abc123/sw.js", ORIGIN, base)).toBeNull();
+  });
+
   it("preserves query and hash", () => {
     expect(resolveApiUrl("/api/x?a=1#frag", ORIGIN, "http://h:3001/api")).toBe("http://h:3001/api/x?a=1#frag");
   });

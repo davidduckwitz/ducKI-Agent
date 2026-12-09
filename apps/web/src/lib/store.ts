@@ -3,7 +3,7 @@ import { create } from "zustand";
 import { io, type Socket } from "socket.io-client";
 import { translations, type Language, type TranslationTree } from "./translations";
 import type { AgentEventType } from "../components/chat/chatTypes";
-import { getSocketUrl } from "./backendUrl";
+import { getSocketPath, getSocketUrl } from "./backendUrl";
 import { useConnectionStore } from "./connectionStore";
 import { api } from "./api";
 import { useLiveBrowserStore } from "./liveBrowserStore";
@@ -343,7 +343,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     useConnectionStore.getState().markConnecting();
 
     const socket = io(socketUrl, {
-      path: "/socket.io",
+      path: getSocketPath(),
       // websocket first, but fall back to HTTP long-polling. Polling matters when the
       // page is served from a public https origin and the backend is on a local address
       // (127.0.0.1/LAN): Chrome's Private Network Access preflight rides the HTTP path,
