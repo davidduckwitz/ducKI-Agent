@@ -70,7 +70,7 @@ apps/server/scripts/.venv-qwen/
 apps/server/scripts/__pycache__/
 apps/server/scripts/verification/
 
-# Home Assistant add-on repository - its own git repo (github.com/davidduckwitz/ducki-ha-addons)
+# Home Assistant add-on repository - its own git repo (github.com/davidduckwitz/ducki-node-homeassistant)
 apps/home-assistant/
 
 shared-workspace/

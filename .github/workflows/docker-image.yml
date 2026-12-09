@@ -6,7 +6,15 @@ name: Docker image
 on:
   push:
     tags: ["v*"]
+  # A tag created on the Releases page does not fire `push` - publishing the release does.
+  release:
+    types: [published]
   workflow_dispatch:
+
+# Pushing a tag and publishing its release must not build the same image twice.
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
