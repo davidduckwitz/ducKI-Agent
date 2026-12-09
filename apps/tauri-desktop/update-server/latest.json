@@ -1,11 +1,11 @@
 {
-  "version": "1.0.33",
-  "notes": "Agent legt beim Coding keine Projekte/Tasks mehr an; neuer Basis-Skill ducki-basics standardmaessig aktiv; haengende Tool-Chips behoben",
-  "pub_date": "2026-12-09T13:30:13Z",
+  "version": "1.0.34",
+  "notes": "Chatterbox: unvollstaendige Python-Umgebung wird erkannt, Button 'Umgebung einrichten' installiert PyTorch + Chatterbox",
+  "pub_date": "2026-12-09T13:56:04Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOGZtY0t2aW1jWjFjREdxSjBvbjJRckkya3JvSnA2Q3FrbEZVSVduaUhHYmpBUlNaRlVRd1pQaHk4QmRJbDF5RTdlN3FobXB6bGRvOE5vek11K3laRVFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODIzMDEzCWZpbGU6RHVjS0kgTm9kZV8xLjAuMzNfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zMwpuRHJFcWVHRUFPaUZ3TFV2ZUlZZHkycWJuVXFScEZhS1FmQ2FuWk9DZCtiSWNJR0MyMWNxeS9YOTNacHdUZ0UrdzJ1YVNFUlNIcHczRHU3V25JSm1Cdz09Cg==",
-      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.33_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFVCQlVhbWg1ZElPb0pIVVVIWkl3MjdIZFNGZHNSU3JEYWZieGRMY25uZ2pKNGNnY1dvRHZUL0JSZVU5YmY3YlZPRXM5cGFHVURrNE5kVkhuUDZFYkFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODI0NTY0CWZpbGU6RHVjS0kgTm9kZV8xLjAuMzRfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zNApiUE1wMm1YMTJZdjVOeG41RkRaMVhVWHhRVm5iUTNwdWl5THNlQVZmcEZkNDVPYTAvNm1rV0lKN21yVW41clRmalB3cy9FdHZ0RStqeWIxWmpqbkhCdz09Cg==",
+      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.34_x64-setup.exe"
     }
   }
 }
