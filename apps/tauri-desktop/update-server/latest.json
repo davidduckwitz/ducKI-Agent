@@ -1,11 +1,11 @@
 {
-  "version": "1.0.29",
-  "notes": "Voice-Modus: Abschlussmeldung nach Erreichen des Schrittlimits, schliessbare Antwortbox, ein Chip pro bearbeiteter Datei, Neuer Chat bleibt im Voice-Modus; HTML-Dateien laden CDN-Styles beim Oeffnen im Browser",
-  "pub_date": "2026-12-09T11:27:19Z",
+  "version": "1.0.30",
+  "notes": "Browser-Vorschau bleibt offen, solange du sie live ansiehst (Agent schliesst sie nach einem Screenshot nicht mehr)",
+  "pub_date": "2026-12-09T11:47:22Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFFhaEg3NGFzKzlnRm1mcUZ2akJLdHVMdmFSUHpYaVZHLzFQZ29KT3V0MmF2KzlGYTV6anZsZk9CVVJTcXBOKzE4ZXFmWTdndEdBL1p6cWZiaWxzcHdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODE1NjM4CWZpbGU6RHVjS0kgTm9kZV8xLjAuMjlfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4yOQpqU2pHSzZMQXJ5Q0dGOWVzSU1uTTdnS3ZxZXd1RmZYRXJ2QUJQSVRCSU5Pc3RMZkxVVWJaQUJOazR2YVN5eDlUR1lsTGw5NitoTUFLdG1lZVdXalVBdz09Cg==",
-      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.29_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOGVLUVltY1F5NFRxdHdYKzh6b2tTeHNDVlduaUhEUDhOMzdvR3pVWFUrd2s1SWd3WFdEZGUwQ2lpQmlHaU1HUUhPc0tXZHJVblN2bzBwdmFUOThCdVF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODE2ODQyCWZpbGU6RHVjS0kgTm9kZV8xLjAuMzBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zMApQeUp6cUo4aEFTZHd5UndhVEZuazZFWVJQT1hsQ2xtbHFpT3U0SlpkaXNxckI4a3dQV1B6dld1cTF4RXBIYnc0Vmd5UndPbHVaUDl3SmN0ak0wSy9CZz09Cg==",
+      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.30_x64-setup.exe"
     }
   }
 }
