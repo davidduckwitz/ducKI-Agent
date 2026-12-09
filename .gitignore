@@ -72,3 +72,5 @@ apps/server/scripts/verification/
 
 # Home Assistant add-on repository - its own git repo (github.com/davidduckwitz/ducki-ha-addons)
 apps/home-assistant/
+
+shared-workspace/
