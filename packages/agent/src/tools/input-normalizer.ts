@@ -101,8 +101,10 @@ export class AliasNormalizer implements InputNormalizer {
       new Map([
         ["project_id", "id"],
         ["projectId", "id"],
-        ["name", "title"],
-        ["project_name", "title"],
+        // The project tool reads `name` (workflow-tools.ts). These used to map name -> title,
+        // which emptied `name` on every well-formed create and made preflight reject it.
+        ["title", "name"],
+        ["project_name", "name"],
       ]),
     ],
     [
@@ -110,8 +112,9 @@ export class AliasNormalizer implements InputNormalizer {
       new Map([
         ["task_id", "id"],
         ["taskId", "id"],
-        ["title", "name"],
-        ["task_title", "name"],
+        // The task tool reads `title`; mapping title -> name (as before) broke every create.
+        ["name", "title"],
+        ["task_title", "title"],
         ["project_id", "projectId"],
       ]),
     ],

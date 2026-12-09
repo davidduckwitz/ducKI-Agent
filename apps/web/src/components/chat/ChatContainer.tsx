@@ -6,6 +6,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { api } from "../../lib/api";
 import { getScreenShareContext } from "../../lib/screenShareContext";
+import { VOICE_ANSWER_INSTRUCTIONS } from "../../lib/voiceAnswerContext";
 import { useI18n } from "../../lib/i18n";
 import { DynamicCharacter } from "./characters/DynamicCharacter";
 import { ToolResponseDock } from "./ToolResponseCard";
@@ -723,17 +724,20 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
     void conversationsQuery.fetchNextPage();
   };
 
-  const toBase64 = (file: File): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const value = String(reader.result ?? "");
-        const base64 = value.includes(",") ? (value.split(",")[1] ?? "") : value;
-        resolve(base64);
-      };
-      reader.onerror = () => reject(new Error(t("chat.attachFile")));
-      reader.readAsDataURL(file);
-    });
+  // Other surfaces (e.g. the voice backdrop's "Agent fragen") hand a prompt to the chat via
+  // a window event: `send: true` sends it right away, otherwise it only fills the composer.
+  const handleSendRef = useRef<(input: string) => Promise<boolean>>(async () => false);
+  useEffect(() => {
+    const onCompose = (event: Event) => {
+      const detail = (event as CustomEvent<{ text?: string; send?: boolean }>).detail;
+      const text = detail?.text?.trim();
+      if (!text) return;
+      if (detail.send) void handleSendRef.current(text);
+      else setComposerDraft({ value: text, revision: Date.now() });
+    };
+    window.addEventListener("ducki:compose", onCompose);
+    return () => window.removeEventListener("ducki:compose", onCompose);
+  }, []);
 
   const handleSend = async (input: string): Promise<boolean> => {
     if ((!input.trim() && attachedFiles.length === 0) || isLoading || uploading) return false;
@@ -745,12 +749,7 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       setUploading(true);
       try {
         for (const file of attachedFiles) {
-          const contentBase64 = await toBase64(file);
-          const uploaded = await api.shared.uploadFile({
-            fileName: file.name,
-            contentBase64,
-            folder: "chat-uploads",
-          });
+          const uploaded = await api.shared.uploadBlob(file, "chat-uploads");
           attachments.push({ name: file.name, path: uploaded.path, mimeType: file.type || undefined });
         }
 
@@ -799,7 +798,8 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       pluginContext ? finalInput : undefined,
       chatProvider,
       chatModel,
-      visionOnly
+      visionOnly,
+      hideTranscript ? VOICE_ANSWER_INSTRUCTIONS : undefined
     );
     setAttachedFiles([]);
     setAnalyzeImages(false);
@@ -882,6 +882,7 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
 
   const contentWidth = compactMode ? "max-w-3xl" : "max-w-4xl";
 
+  handleSendRef.current = handleSend;
   return (
     <div className="flex h-full min-h-0 flex-col lg:flex-row">
       {!hideTranscript && (
@@ -1113,14 +1114,18 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
         {/* Composer area - live tool progress sits directly above the input */}
         <div className="shrink-0 px-3 pb-3 sm:px-6">
           <div className={`mx-auto w-full ${contentWidth} space-y-2`}>
+            {/* The voice workspace shows tool activity as its own chips on the right edge - keep
+                this mounted there (it maintains runningTools) but visually hidden. */}
             {conversationId && socket && (
-              <ToolEventsDisplay
-                conversationId={conversationId.toString()}
-                socket={socket}
-                onToolExecutionComplete={(summary) => {
-                  setToolSummaries((prev) => [...prev, { id: summary.id, events: summary.events }]);
-                }}
-              />
+              <div className={hideTranscript ? "hidden" : undefined}>
+                <ToolEventsDisplay
+                  conversationId={conversationId.toString()}
+                  socket={socket}
+                  onToolExecutionComplete={(summary) => {
+                    setToolSummaries((prev) => [...prev, { id: summary.id, events: summary.events }]);
+                  }}
+                />
+              </div>
             )}
 
             <ChatComposer
@@ -1154,7 +1159,8 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       )}
 
       {/* Tool Response Dock - only show tool calls for current conversation */}
-      {showToolDock && toolCalls.length > 0 && (
+      {/* (hidden in the voice workspace, which shows its own tool chips) */}
+      {showToolDock && !hideTranscript && toolCalls.length > 0 && (
         <ToolResponseDock
           toolCalls={toolCalls.filter(call => call.conversationId === conversationId)}
           onRemove={removeToolCall}

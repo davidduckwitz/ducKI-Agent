@@ -1,6 +1,7 @@
-import { Router, type IRouter } from "express";
+import { Router, type IRouter, type Request } from "express";
 import { createApiError, createApiResponse } from "@ducki/shared";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, renameSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, renameSync } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import type { DatabaseService } from "@ducki/database";
 import { SHARED_WORKSPACE_ROOT } from "@ducki/tools";
@@ -16,6 +17,39 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 };
 
 export const sharedRouter: IRouter = Router();
+
+/** Only chat attachments (folder="chat-uploads", see ChatContainer.tsx) become artifacts - a
+ *  plain SharedWorkspace file-browser upload is just the user organizing their own workspace,
+ *  not something the agent produced/received as part of a conversation. */
+async function recordChatUploadArtifact(
+  req: Request,
+  safeFolder: string,
+  safeFileName: string,
+  relativePath: string,
+  sizeBytes: number
+): Promise<void> {
+  if (!safeFolder.startsWith("chat-uploads")) return;
+  const db = req.app.locals["db"] as DatabaseService | undefined;
+  const ext = safeFileName.split(".").pop()?.toLowerCase() ?? "";
+  await db?.createArtifact({
+    filename: safeFileName,
+    mimeType: MIME_BY_EXTENSION[ext] ?? "application/octet-stream",
+    sizeBytes,
+    path: relativePath,
+    sourceUrl: null,
+    platform: null,
+    transcript: null,
+    framesJson: null,
+    thumbnailDataUrl: null,
+    durationSec: null,
+    conversationId: null,
+    source: "chat_upload",
+    status: "ready",
+    error: null,
+  }).catch(() => {
+    // Best-effort - a failed artifact record must never break the actual upload.
+  });
+}
 
 const SHARED_ROOT = SHARED_WORKSPACE_ROOT;
 
@@ -165,6 +199,42 @@ sharedRouter.get("/view", (req, res) => {
   }
 });
 
+/**
+ * Opens a shared file as a page in its own tab: `/api/shared/serve/<folder>/<file>`.
+ *
+ * `/view?path=` is fine for an <img src>, but a generated HTML page broke there twice: helmet's
+ * default CSP (script-src 'self') blocked CDN scripts such as Tailwind and every inline script,
+ * and relative references (style.css, img/x.png) resolved against /api/shared/ instead of the
+ * page's folder. Path-based like the coding preview's /serve/*, with the same CSP that only
+ * restricts framing, so the page loads what it would load opened from disk.
+ */
+sharedRouter.get("/serve/*", (req, res) => {
+  try {
+    ensureSharedRoot();
+    const rel = String((req.params as Record<string, string>)["0"] ?? "");
+    let absolutePath = absoluteFromRelative(rel);
+    if (existsSync(absolutePath) && statSync(absolutePath).isDirectory()) {
+      absolutePath = join(absolutePath, "index.html");
+    }
+    if (!existsSync(absolutePath)) {
+      res.status(404).json(createApiError("File not found"));
+      return;
+    }
+
+    const trustedOrigins = "tauri://localhost https://tauri.localhost http://tauri.localhost https://ducki.cloud";
+    const selfHost = String(req.headers["host"] ?? "").trim();
+    const hostOrigins = /^[a-z0-9.-]+(:\d+)?$/i.test(selfHost) ? ` https://${selfHost} http://${selfHost}` : "";
+    const extra = process.env["DUCKI_FRAME_ANCESTORS"] ? ` ${process.env["DUCKI_FRAME_ANCESTORS"]}` : "";
+    res.setHeader("Content-Security-Policy", `frame-ancestors 'self' http://localhost:* http://127.0.0.1:* ${trustedOrigins}${hostOrigins}${extra}`);
+    res.removeHeader("X-Frame-Options");
+    res.removeHeader("Cross-Origin-Embedder-Policy");
+    res.setHeader("Cache-Control", "no-store, must-revalidate");
+    res.sendFile(absolutePath);
+  } catch (error) {
+    res.status(400).json(createApiError(error instanceof Error ? error.message : String(error)));
+  }
+});
+
 sharedRouter.post("/write", (req, res) => {
   try {
     ensureSharedRoot();
@@ -227,35 +297,77 @@ sharedRouter.post("/upload", async (req, res) => {
     const buffer = Buffer.from(contentBase64, "base64");
     writeFileSync(absolutePath, buffer);
 
-    // Only chat attachments (folder="chat-uploads", see ChatContainer.tsx) become artifacts -
-    // a plain SharedWorkspace file-browser upload is just the user organizing their own
-    // workspace, not something the agent produced/received as part of a conversation.
-    if (safeFolder.startsWith("chat-uploads")) {
-      const db = req.app.locals["db"] as DatabaseService | undefined;
-      const ext = safeFileName.split(".").pop()?.toLowerCase() ?? "";
-      await db?.createArtifact({
-        filename: safeFileName,
-        mimeType: MIME_BY_EXTENSION[ext] ?? "application/octet-stream",
-        sizeBytes: buffer.length,
-        path: relativePath,
-        sourceUrl: null,
-        platform: null,
-        transcript: null,
-        framesJson: null,
-        thumbnailDataUrl: null,
-        durationSec: null,
-        conversationId: null,
-        source: "chat_upload",
-        status: "ready",
-        error: null,
-      }).catch(() => {
-        // Best-effort - a failed artifact record must never break the actual upload.
-      });
-    }
+    await recordChatUploadArtifact(req, safeFolder, safeFileName, relativePath, buffer.length);
 
     res.json(createApiResponse({ uploaded: true, path: relativePath, size: buffer.length }));
   } catch (error) {
     res.status(400).json(createApiError(error instanceof Error ? error.message : String(error)));
+  }
+});
+
+/** Ceiling for one streamed upload (chat videos, big files). */
+const MAX_STREAM_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024;
+
+/**
+ * POST /api/shared/upload-stream?fileName=<name>&folder=<folder> - same result as /upload, but
+ * the file is the RAW request body (not base64 in JSON), piped straight to disk. /upload is
+ * capped by the 50 MB JSON body limit (~37 MB of actual file after base64) and has to hold the
+ * whole file in memory several times; this has neither problem. express.json() only parses
+ * application/json, so this body reaches the handler unconsumed.
+ */
+sharedRouter.post("/upload-stream", async (req, res) => {
+  try {
+    ensureSharedRoot();
+    if ((req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+      res.status(415).json(createApiError("Send the file as a raw binary body, not JSON"));
+      return;
+    }
+    const fileName = typeof req.query["fileName"] === "string" ? req.query["fileName"] : "";
+    const folder = typeof req.query["folder"] === "string" ? req.query["folder"] : "";
+    if (!fileName) {
+      res.status(400).json(createApiError("fileName is required"));
+      return;
+    }
+    const declared = Number(req.headers["content-length"] ?? NaN);
+    if (Number.isFinite(declared) && declared > MAX_STREAM_UPLOAD_BYTES) {
+      res.status(413).json(createApiError("File too large"));
+      return;
+    }
+
+    const safeFileName = sanitizeRelativePath(fileName).split("/").pop() ?? "upload.bin";
+    const safeFolder = folder ? sanitizeRelativePath(folder) : "";
+    const relativePath = safeFolder ? `${safeFolder}/${safeFileName}` : safeFileName;
+    const target = absoluteFromRelative(relativePath);
+    mkdirSync(dirname(target), { recursive: true });
+
+    // Write to a temp name first so an aborted upload never leaves a truncated file under
+    // the real name (which the agent might then pick up).
+    const partPath = `${target}.part-${process.pid}-${Date.now()}`;
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_STREAM_UPLOAD_BYTES) req.destroy(new Error("File too large"));
+    });
+    try {
+      await pipeline(req, createWriteStream(partPath));
+    } catch (error) {
+      rmSync(partPath, { force: true });
+      throw error;
+    }
+    if (size === 0) {
+      rmSync(partPath, { force: true });
+      res.status(400).json(createApiError("Empty upload"));
+      return;
+    }
+    renameSync(partPath, target);
+
+    await recordChatUploadArtifact(req, safeFolder, safeFileName, relativePath, size);
+
+    res.json(createApiResponse({ uploaded: true, path: relativePath, size }));
+  } catch (error) {
+    if (res.headersSent) return;
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(/too large/i.test(message) ? 413 : 400).json(createApiError(message));
   }
 });
 

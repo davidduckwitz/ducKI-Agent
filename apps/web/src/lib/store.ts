@@ -3,7 +3,7 @@ import { create } from "zustand";
 import { io, type Socket } from "socket.io-client";
 import { translations, type Language, type TranslationTree } from "./translations";
 import type { AgentEventType } from "../components/chat/chatTypes";
-import { getSocketUrl } from "./backendUrl";
+import { getSocketPath, getSocketUrl } from "./backendUrl";
 import { useConnectionStore } from "./connectionStore";
 import { api } from "./api";
 import { useLiveBrowserStore } from "./liveBrowserStore";
@@ -160,6 +160,8 @@ export interface ToolCallRecord {
   };
   tabId?: string;
   conversationId?: number; // Link to chat conversation - allows per-chat filtering
+  /** Timestamp of the tool_result event (for durations in the Shell tab / chips). */
+  completedAt?: string;
 }
 
 /** Upper bound on the retained tool-call history. Only the last two are ever displayed. */
@@ -244,7 +246,9 @@ interface AppState {
     model?: string,
     /** "Bildanalyse" toggle: skip skills/tools/planner and analyze the attached image(s)
      *  directly with the user's prompt. No-op server-side unless an image is attached. */
-    visionOnly?: boolean
+    visionOnly?: boolean,
+    /** Instructions for this turn only (voice answer format); reach the system prompt, not the user's text. */
+    turnInstructions?: string
   ) => Promise<void>;
   handleNewChat: () => void;
   stopMessage: () => void;
@@ -339,7 +343,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     useConnectionStore.getState().markConnecting();
 
     const socket = io(socketUrl, {
-      path: "/socket.io",
+      path: getSocketPath(),
       // websocket first, but fall back to HTTP long-polling. Polling matters when the
       // page is served from a public https origin and the backend is on a local address
       // (127.0.0.1/LAN): Chrome's Private Network Access preflight rides the HTTP path,
@@ -812,9 +816,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...(activity.url ? { url: activity.url } : {}),
             ...(activity.title ? { title: activity.title } : {}),
             lastUsed: activity.timestamp,
-            isActive: activity.action !== "close" || !activity.success,
+            isActive: activity.action !== "close" || !activity.success || activity.keptOpen === true,
           });
-          if (activity.action === "close" && activity.success) get().removeBrowserSession(sessionId);
+          if (activity.action === "close" && activity.success && !activity.keptOpen) get().removeBrowserSession(sessionId);
         } else if (activity.success) {
           void get().refreshBrowserSessions();
         }
@@ -824,8 +828,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // Tool call tracking
     socket.on("tool:call_started", (data: { timestamp: string; conversationId?: number; data?: Record<string, unknown> }) => {
       if (!belongsToActiveConversation(data.conversationId)) return;
-      const toolData = data.data as { count?: number; tools?: string[]; summaries?: string[]; callIds?: string[] } | undefined;
+      const toolData = data.data as { count?: number; tools?: string[]; summaries?: string[]; callIds?: string[]; inputs?: Array<Record<string, unknown>> } | undefined;
       const tools = toolData?.tools ?? [];
+      const inputs = toolData?.inputs ?? [];
       const summaries = toolData?.summaries ?? [];
       const callIds = toolData?.callIds ?? [];
 
@@ -841,7 +846,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           toolName: tools[i] ?? "unknown",
           timestamp: data.timestamp,
           status: "executing",
-          input: { summary: summaries[i], toolName: tools[i] },
+          input: { ...(inputs[i] ?? {}), summary: summaries[i], toolName: tools[i] },
+          action: typeof inputs[i]?.["action"] === "string" ? (inputs[i]?.["action"] as string) : undefined,
           conversationId: data.conversationId,
         };
         get().addToolCall(toolCall);
@@ -850,7 +856,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     socket.on("tool:call_completed", (data: { timestamp: string; conversationId?: number; data?: Record<string, unknown> }) => {
       if (!belongsToActiveConversation(data.conversationId)) return;
-      const toolData = data.data as { toolName?: string; callId?: string; success?: boolean; error?: string; summary?: string; disposition?: string } | undefined;
+      const toolData = data.data as { toolName?: string; callId?: string; success?: boolean; error?: string; summary?: string; disposition?: string; path?: string; sharedPath?: string; details?: Record<string, unknown> } | undefined;
       const toolName = toolData?.toolName ?? "unknown";
       const callId = toolData?.callId;
 
@@ -877,8 +883,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().updateToolCall(toolCall.id, {
           status: toolData?.success ? "completed" : "failed",
           result: toolData?.success
-            ? { success: true, output: toolData.summary }
-            : { success: false, error: toolData?.error ?? "Unknown error" },
+            ? {
+                success: true,
+                output: toolData.summary,
+                data: {
+                  ...(toolData.path ? { path: toolData.path } : {}),
+                  ...(toolData.details ?? {}),
+                  ...(toolData.sharedPath ? { sharedPath: toolData.sharedPath } : {}),
+                },
+              }
+            : { success: false, error: toolData?.error ?? "Unknown error", data: toolData?.details },
+          completedAt: data.timestamp,
         });
       } else {
         // Log when tool call is not found (helps debug missing responses)
@@ -900,7 +915,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ socket: null, connected: false });
   },
 
-  sendMessage: async (content: string, attachments?: ChatAttachment[], agentMode?: AgentMode, displayContent?: string, provider?: string, model?: string, visionOnly?: boolean) => {
+  sendMessage: async (content: string, attachments?: ChatAttachment[], agentMode?: AgentMode, displayContent?: string, provider?: string, model?: string, visionOnly?: boolean, turnInstructions?: string) => {
     const { socket, conversationId, sessionChatId, isLoading, reasoningEffort } = get();
     if (!socket || !content.trim() || isLoading) return;
 
@@ -969,6 +984,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         provider,
         model,
         localMessageId: messageId,
+        ...(turnInstructions ? { turnInstructions } : {}),
       });
     } catch (error) {
       const errorText = error instanceof Error ? error.message : String(error);

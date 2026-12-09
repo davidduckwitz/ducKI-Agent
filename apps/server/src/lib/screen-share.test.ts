@@ -4,7 +4,14 @@ vi.mock("./desktop-control.js", async (original) => ({
   ...await original<typeof import("./desktop-control.js")>(),
   runDesktopAction: vi.fn(async () => ({ screenshot: "frame", format: "jpeg" })),
 }));
+const elementRun = vi.hoisted(() => vi.fn(async () => ({ done: true })));
+vi.mock("./agent-desktop.js", async (original) => ({
+  ...await original<typeof import("./agent-desktop.js")>(),
+  agentDesktopAvailable: () => true,
+  createElementController: () => ({ run: elementRun, reset: vi.fn() }),
+}));
 import { validateDesktopAction, runDesktopAction } from "./desktop-control.js";
+import { renderTree, validateElementAction } from "./agent-desktop.js";
 import { createScreenShareSession, isLocalDesktopClient } from "./screen-share.js";
 
 beforeEach(() => vi.clearAllMocks());
@@ -58,6 +65,52 @@ describe("screen sharing capability", () => {
     test.configure("desktop", true);
     expect((await test.session.tool()!.execute({ action: "key", key: "TAB" })).success).toBe(true);
     expect(runDesktopAction).toHaveBeenCalledWith(expect.objectContaining({ action: "key", key: "TAB" }), expect.any(AbortSignal));
+  });
+});
+describe("element actions", () => {
+  it("are neither offered nor accepted for a shared browser window", async () => {
+    const test = setup(); test.configure("display");
+    const tool = test.session.tool()!;
+    expect(JSON.stringify(tool.definition)).not.toContain("snapshot");
+    expect((await tool.execute({ action: "list_windows" })).success).toBe(false);
+    expect(elementRun).not.toHaveBeenCalled();
+  });
+  it.runIf(process.platform === "win32")("allow reading the desktop but acting only with the control grant", async () => {
+    const test = setup(); test.configure("desktop");
+    const tool = test.session.tool()!;
+    expect(JSON.stringify(tool.definition)).toContain("click_ref");
+    expect((await tool.execute({ action: "snapshot", window_id: "w-12" })).success).toBe(true);
+    expect((await tool.execute({ action: "click_ref", ref: "e3" })).success).toBe(false);
+    expect(elementRun).toHaveBeenCalledTimes(1);
+    test.configure("desktop", true);
+    expect((await test.session.tool()!.execute({ action: "click_ref", ref: "e3" })).success).toBe(true);
+    expect(elementRun).toHaveBeenLastCalledWith(expect.objectContaining({ action: "click_ref", ref: "e3" }), expect.any(AbortSignal));
+  });
+  it.each([
+    { action: "click_ref" }, { action: "click_ref", ref: "--headed" }, { action: "click_ref", ref: "e1;calc" },
+    { action: "snapshot" }, { action: "snapshot", window_id: "--headed" }, { action: "find", window_id: "w-1" },
+    { action: "find", window_id: "w-1", role: "--headed" }, { action: "select", ref: "e2" },
+    { action: "set_value", ref: "e2" }, { action: "launch", app: "cmd.exe" }, { action: "focus_window", app: "a&b" },
+  ])("rejects malformed element command %j", (input) => { expect(() => validateElementAction(input)).toThrow(); });
+  it("accepts short and qualified refs and keeps literal values", () => {
+    expect(validateElementAction({ action: "click_ref", ref: "@s20oiqzzbkrqsz:e3" }).ref).toBe("@s20oiqzzbkrqsz:e3");
+    expect(validateElementAction({ action: "set_value", ref: "e3", text: "-5 $(x)" }).text).toBe("-5 $(x)");
+    expect(validateElementAction({ action: "set_value", ref: "e3", text: "" }).text).toBe("");
+    expect(validateElementAction({ action: "find", app: "CalculatorApp.exe", name: "Gleich" }).name).toBe("Gleich");
+  });
+  it("renders a compact tree with short refs and drill hints", () => {
+    const { text, truncated } = renderTree({ role: "window", name: "Rechner", children: [
+      { role: "group", children: [{ ref_id: "@sabc123:e3", role: "button", name: "Sieben" }] },
+      { ref_id: "@sabc123:e4", role: "group", name: "Liste", children_count: 12 },
+      { ref_id: "@sabc123:e5", role: "textfield", name: "Suche", value: "hallo", states: ["focused", "readonly"] },
+    ] });
+    expect(truncated).toBe(false);
+    expect(text).toBe([
+      'window "Rechner"',
+      '  e3 button "Sieben"',
+      '  e4 group "Liste" (+12 – mit root=e4 aufklappen)',
+      '  e5 textfield "Suche" = "hallo" [focused]',
+    ].join("\n"));
   });
 });
 describe("desktop input validation", () => {

@@ -589,7 +589,10 @@ export function createWorkflowTools(db: DatabaseService, connectorRegistry?: Con
 
   const projectTool: ToolExecutor = {
     name: "project",
-    description: "Create, list, inspect, update, and delete projects",
+    description:
+      "Create, list, inspect, update, and delete entries in the user's project list. Use ONLY " +
+      "when the user explicitly asks to manage projects. Never create a project as a preparation " +
+      "step for coding work - to build something, write the files directly.",
     definition: {
       name: "project",
       description: "Project management operations",
@@ -660,7 +663,9 @@ export function createWorkflowTools(db: DatabaseService, connectorRegistry?: Con
   const taskTool: ToolExecutor = {
     name: "task",
     description:
-      "Create, list, inspect, update, and complete tasks. Only for tasks explicitly created " +
+      "Create, list, inspect, update, and complete entries in the user's task list. Use ONLY when " +
+      "the user explicitly asks to create or manage tasks - never to split up or plan coding work " +
+      "(milestones in a request are NOT tasks to create; just implement them). Only for tasks explicitly created " +
       "with action 'create' (or 'split'). NOT for the numbered step checklist shown in the " +
       "prompt (\"## Step checklist\") — that advances automatically as steps are verified; " +
       "calling task complete/update on a step's number will fail since it isn't a task id.",

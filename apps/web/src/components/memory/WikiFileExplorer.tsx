@@ -173,16 +173,7 @@ export function WikiFileExplorer({ rootPath }: { rootPath: string }) {
 
   const upload = useMutation({
     mutationFn: async (file: File) => {
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const raw = String(reader.result ?? "");
-          resolve(raw.includes(",") ? (raw.split(",")[1] ?? "") : raw);
-        };
-        reader.onerror = () => reject(new Error("Datei konnte nicht gelesen werden"));
-        reader.readAsDataURL(file);
-      });
-      return api.shared.uploadFile({ fileName: file.name, contentBase64: base64, folder: currentDir });
+      return api.shared.uploadBlob(file, currentDir);
     },
     onSuccess: refresh,
   });

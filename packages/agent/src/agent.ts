@@ -1,4 +1,4 @@
-import { jsonrepair } from "jsonrepair";
+import { compactToolInput, compactToolResult } from "./tool-ui-payload.js";
 import type { LLMProvider } from "@ducki/providers";
 import { isProviderConnectionError, isAbortError, withReasoningEffort, resolveReasoningEffort } from "@ducki/providers";
 import type { LLMMessage, ToolResult, LLMContent, ToolCall } from "@ducki/shared";
@@ -6,9 +6,8 @@ import { tokenizeText, isIncompleteResponse, isLikelyTruncatedByLength } from "@
 import type { DatabaseService } from "@ducki/database";
 import type { Logger } from "@ducki/logger";
 import { getRootLogger } from "@ducki/logger";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve, basename, sep } from "node:path";
-import { listPluginSkillDirs } from "./plugins/index.js";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { skillsRoot as resolveSkillsRoot, pluginsRoot } from "@ducki/shared";
 import { randomUUID, createHash } from "node:crypto";
 import { ConversationManager } from "./conversation/conversation.js";
@@ -25,19 +24,16 @@ import { ChecklistManager, type ChecklistItem } from "./checklist/checklist-mana
 import { CostTracker } from "./cost/cost-tracker.js";
 import { History } from "./history/history.js";
 import { createWorkflowTools } from "./workflow/workflow-tools.js";
-import { resolveToolAlias, resolveToolAction, resolveCanonicalAction, TOOL_ACTION_ALIAS_MAP } from "./tools/tool-aliases.js";
 import { summarizeToolCall } from "./tools/tool-summary.js";
 import { loadToolManifests, isToolActive, createToolExecutorRegistry, type ToolManifestEntry, type ToolExecutorRegistry } from "./tools/tool-registry.js";
 import { createScriptTools } from "./tools/script-tools.js";
 import { createVisionTools } from "./vision/vision-tools.js";
-import { analyzeVideo } from "./media/video-processing.js";
 import { ToolExecutionGraph } from "./executor/tool-graph.js";
 import { skillSelector } from "./skill-selector/selector.js";
-import { withManifestCache, listSkillMdFiles } from "./skill-selector/skill-cache.js";
 import { taskRulesGuidance, platformHintGuidance, type PlatformChannel } from "./prompt/guidance-blocks.js";
 import { ConversationCompressor } from "./conversation/compressor.js";
 import { TokenCounter } from "./context/token-counter.js";
-import { extractFileContent, EMPTY_CONTENT_ERROR, isIntentionalEmptyWrite, SHARED_WORKSPACE_ROOT, looksLikeLeakedToolCallAttempt } from "@ducki/tools";
+import { looksLikeLeakedToolCallAttempt } from "@ducki/tools";
 import { buildRepositorySnapshot } from "./coding/repo-snapshot.js";
 import { modeDetector } from "./config/mode-detector.js";
 import { toolTraceCollector } from "./executor/tool-traces.js";
@@ -67,432 +63,43 @@ import { ToolHealthMonitor } from "./tool-health/tool-health-monitor.js";
 import { ThinkBlockParser } from "./parsers/think-block-parser.js";
 import { ToolDependencyChecker } from "./tool-strategy/tool-dependencies.js";
 
-import { AgentOptions, AgentEventEmitter, AgentStatus, AgentRunResult, SkillManifest, SkillSummary, SkillScore, AgentRuntimeControls, AgentRunEvent, AgentRunContextCaps, AgentRunOptions, AgentRunAttachment, AgentRunEventType, RunJournalEntry } from "./config/interfaces_types";
+import { AgentOptions, AgentEventEmitter, AgentStatus, AgentRunResult, SkillManifest, SkillSummary, AgentRuntimeControls, AgentRunEvent, AgentRunContextCaps, AgentRunOptions, AgentRunEventType, RunJournalEntry } from "./config/interfaces_types";
 import { computeToolPruneCut, prunedToolOutput } from "./context/tool-output-pruning.js";
+import { ToolCallParser } from "./parsers/tool-call-parser.js";
+import { ToolInputResolver } from "./tools/tool-input-resolver.js";
+import { SkillCatalog } from "./skills/skill-catalog.js";
+import { AttachmentContentBuilder } from "./media/attachments.js";
+import { RuntimeControlsLoader } from "./config/runtime-controls-loader.js";
+import {
+  detectUnexecutedCodeFence,
+  detectFalseCompletionClaim,
+  detectFileCreationClaim,
+  looksLikeFinalReport,
+  detectForwardIntentClaim,
+  looksLikeReflectionSchemaLeak,
+} from "./response/claim-detection.js";
+import { DEFAULT_SYSTEM_PROMPT, VISION_ONLY_SYSTEM_PROMPT } from "./prompt/system-prompt.js";
+import {
+  internalPromptMetadata,
+  isReadOnlyToolCall,
+  callWouldPersistContent,
+  toolCallMayOnlySucceedOncePerRun,
+  isSelfContainedNativeCall,
+  isTruncatedJsonTail,
+  buildToolResultDedupeKey,
+} from "./tools/tool-call-classification.js";
+
+// Re-exported so existing imports from "./agent.js" (index.ts, CodingAgent, tests) keep working.
+export { DEFAULT_SYSTEM_PROMPT, TOOL_CALL_FORMAT_BLOCK, VISION_ONLY_SYSTEM_PROMPT } from "./prompt/system-prompt.js";
+export {
+  isReadOnlyToolCall,
+  callWouldPersistContent,
+  toolCallMayOnlySucceedOncePerRun,
+  isSelfContainedNativeCall,
+  isTruncatedJsonTail,
+  buildToolResultDedupeKey,
+} from "./tools/tool-call-classification.js";
 // Event Emitter for Agent lifecycle events (chunk streaming, state updates)
-
-/**
- * The tool-call format contract every parser in this file (extractToolCall,
- * extractHermesCall, parseLooseObject, ...) is built against. Exported so other
- * agent-like classes (e.g. CodingAgent) can compose it into their own system
- * prompt without risking drift from the actual parser behavior.
- */
-/**
- * Read-only tool calls whose result is fully superseded by a later identical call.
- *
- * A coding run reads a file, edits it, and reads it again to check the edit - so the same file
- * lands in the context two or three times, and every later iteration pays for all of those
- * copies again. Only the newest one can possibly be accurate after an edit; the older ones are
- * pure cost AND a correctness hazard, because the model can quote a stale version of a file it
- * has already changed.
- *
- * Restricted to tools that only observe. A `write`, a shell command or an HTTP POST is an EVENT
- * - two identical calls are two things that happened, and collapsing them would rewrite history.
- */
-const DEDUPABLE_READ_ONLY_CALLS: Record<string, ReadonlySet<string> | true> = {
-  filesystem: new Set(["read", "list", "glob", "grep", "stat", "exists", "outline"]),
-  git: new Set(["status", "diff", "log", "branch"]),
-  diagnostics: true,
-};
-
-/** Metadata shared by synthetic user-role turns that steer the model, not the human-visible chat. */
-function internalPromptMetadata(
-  kind: string,
-  extra: Record<string, unknown> = {}
-): Record<string, unknown> {
-  return { ...extra, internal: true, runtimeContext: true, kind };
-}
-
-/**
- * True for a call that only observes. Shares DEDUPABLE_READ_ONLY_CALLS with the context
- * de-duplicator on purpose: "safe to collapse an older copy of" and "safe to run while the
- * tool is considered unhealthy" are the same property - the call changes nothing.
- */
-export function isReadOnlyToolCall(toolName: string, input: Record<string, unknown>): boolean {
-  const allowed = DEDUPABLE_READ_ONLY_CALLS[toolName];
-  if (!allowed) return false;
-  if (allowed === true) return true;
-  return allowed.has(String(input["action"] ?? "").toLowerCase());
-}
-
-/**
- * True for a call that would persist a payload the model authored - i.e. one where an
- * incomplete payload means an incomplete artefact on disk.
- *
- * Deliberately narrow: only the filesystem writes. A truncated `shell` command or `grep` is
- * either syntactically broken (and fails loudly) or harmless, whereas a truncated file body
- * lands as a plausible-looking file nobody can tell is cut off.
- */
-export function callWouldPersistContent(toolName: string, input: Record<string, unknown>): boolean {
-  if (toolName !== "filesystem") return false;
-  const action = String(input["action"] ?? "").toLowerCase();
-  // "edit"/"edit_lines" persist a model-authored payload (newString / content) exactly like
-  // write/append - a cut-off newString would splice a truncated fragment into an otherwise
-  // real file just as invisibly as a cut-off write.
-  return action === "write" || action === "append" || action === "edit" || action === "edit_lines";
-}
-
-/**
- * Exact replays of model-authored file mutations never add information. After the first
- * successful execution they either overwrite the same bytes, append them twice, or make an
- * edit fail because its old text is already gone. Read/test calls remain repeatable because
- * they are legitimate verification after a mutation.
- */
-export function toolCallMayOnlySucceedOncePerRun(
-  toolName: string,
-  input: Record<string, unknown>
-): boolean {
-  return callWouldPersistContent(toolName, input);
-}
-
-/**
- * True when a native (structured) tool call is self-contained — i.e. it already carries
- * whatever content-bearing field its tool+action combination needs, so text extraction from
- * the response body is unnecessary.
- *
- * The canonical case: a native `filesystem(action:"write")` call with a `content` string
- * in its arguments is fully self-contained. The same call WITHOUT `content` (bare action/path)
- * means the model put the file body in a text heredoc instead, and text extraction must
- * pick it up.
- *
- * Tools that never need a content field (reads, lists, shell commands, etc.) are always
- * self-contained — the native arguments are the complete call.
- */
-/**
- * Maps tool+action → the field names that carry the action's payload. A native call is
- * "self-contained" when at least one of its listed fields is a non-empty string.
- *
- * Tools not listed here (reads, lists, shell, etc.) are always self-contained because
- * they never need a content-bearing field — the native arguments are the complete call.
- */
-const CONTENT_FIELD_MAP: Record<string, Record<string, readonly string[]>> = {
-  filesystem: {
-    write:      ["content", "contents"],
-    append:     ["content", "contents"],
-    edit:       ["content", "contents"],
-    edit_lines: ["content", "contents"],
-  },
-  browser: {
-    evaluate: ["script"],
-  },
-  http: {
-    post:  ["body"],
-    put:   ["body"],
-    patch: ["body"],
-  },
-  memory: {
-    add:     ["content"],
-    replace: ["content"],
-  },
-};
-
-export function isSelfContainedNativeCall(
-  toolName: string,
-  input: Record<string, unknown>
-): boolean {
-  const action = String(input["action"] ?? "").toLowerCase();
-  const fields = CONTENT_FIELD_MAP[toolName]?.[action];
-  if (!fields) return true; // not in the map → no content field needed → always self-contained
-  return fields.some((field) => {
-    const value = input[field];
-    if (value == null) return false; // undefined or null
-    if (typeof value === "string") return value !== ""; // non-empty string
-    if (typeof value === "object") return true; // object (e.g. HTTP body) is always truthy
-    if (typeof value === "number" || typeof value === "boolean") return true; // primitives
-    return false;
-  });
-}
-
-/**
- * True when a raw tool-call arguments string is structurally INCOMPLETE - i.e. it ends inside
- * an unterminated string literal or with brackets still open. That is the fingerprint of a
- * response cut off mid-call: the provider stopped emitting (output budget, dropped stream)
- * while the model was still writing the arguments. The repair layers below (jsonrepair etc.)
- * would happily CLOSE the dangling string and hand over whatever had arrived, so a truncated
- * `content` field would be written with success:true whenever the provider's finish_reason
- * doesn't report the cut (common with local backends).
- *
- * The check is deliberately structural, not syntactic: it must NOT fire on complete-but-loose
- * JSON (single quotes, unquoted keys, trailing commas, missing outer braces) - those are
- * repairs, not truncation. It fires only when a quote or a bracket is genuinely left open at
- * the end, which no complete output ever does.
- */
-export function isTruncatedJsonTail(raw: string): boolean {
-  const text = raw.trim();
-  if (text.length === 0) return false;
-  let inString = false;
-  let depth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i]!;
-    if (inString) {
-      if (char === "\\") {
-        // Escaped char: the next character is literal, skip it. A lone trailing backslash
-        // leaves the string open (i = length), which the inString check below catches.
-        i++;
-      } else if (char === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-    } else if (char === "{" || char === "[") {
-      depth++;
-    } else if (char === "}" || char === "]") {
-      depth--;
-    }
-  }
-  return inString || depth > 0;
-}
-
-export function buildToolResultDedupeKey(
-  toolName: string,
-  input: Record<string, unknown>
-): string | undefined {
-  const allowed = DEDUPABLE_READ_ONLY_CALLS[toolName];
-  if (!allowed) return undefined;
-
-  if (allowed !== true) {
-    const action = String(input["action"] ?? "").toLowerCase();
-    if (!allowed.has(action)) return undefined;
-  }
-
-  // Key on the WHOLE input, key-sorted: a read of lines 1-100 and a read of lines 500-600 are
-  // different information and must not collapse into one another. Only a byte-identical call
-  // is treated as a repeat.
-  const normalized = Object.keys(input)
-    .filter((key) => input[key] !== undefined)
-    .sort()
-    .map((key) => `${key}=${JSON.stringify(input[key])}`)
-    .join("&");
-
-  return `${toolName}|${normalized}`;
-}
-
-export const TOOL_CALL_FORMAT_BLOCK = `## Tool Call Format - CRITICAL RULES
-Emit tool calls EXACTLY in this format (JSON must be valid and complete):
-[TOOL:toolName({"key": "value", "number": 123})]
-
-Examples of CORRECT tool calls:
-- [TOOL:task({"action": "create", "title": "My Task", "projectId": 1})]
-- [TOOL:project({"action": "list"})]
-- [TOOL:shell({"command": "ls -la"})]
-- [TOOL:browser({"action": "screenshot", "sessionId": "browser_session"})]
-
-CRITICAL FOR BROWSER TASKS: ALWAYS capture screenshots AFTER navigating to a page:
-1. [TOOL:browser({"action": "launch"})]
-2. [TOOL:browser({"action": "goto", "sessionId": "browser_session", "url": "..."})]
-3. [TOOL:browser({"action": "screenshot", "sessionId": "browser_session"})]  ← REQUIRED to see page
-4. Analyze the screenshot content
-5. Take action based on what you see
-
-Rules:
-1. ALL JSON keys must be in double quotes ("key" not 'key' or key)
-2. JSON values must be properly escaped and typed (strings in quotes, numbers without quotes)
-3. Do NOT use {json: ...} or {args: ...} - put the actual key-value pairs
-4. If multiple independent tool calls needed (no dependencies), emit multiple [TOOL:...] markers in same response
-5. For dependent calls (result needed as input), emit one at a time and wait for result
-6. Always close with )] - never leave it hanging
-7. When reporting a tool's result back to the user, copy exact values (numbers, times, dates, names) directly from the tool result - never recalculate, estimate, or recall them from your own knowledge
-8. NEVER write text claiming a tool ran, a file was written, or work was "submitted"/"completed" unless you emitted the actual [TOOL:...] marker IN THIS SAME RESPONSE. A sentence like "The X tool was executed" or "all files were submitted as the final solution" with no marker present is a lie - nothing happened. Only use a tool name that is actually in your tool list; do not invent one or reuse a real tool for an unrelated purpose (e.g. "gateway" sends outbound messages to Discord/Telegram/webhooks - it does not write files).
-
-## Writing files - USE THE BLOCK FORMAT (strongly preferred)
-When writing a file (code, HTML, JSON, any multi-line content), DO NOT embed the content inside JSON. Use the block form instead - the content is taken EXACTLY as written, with no escaping:
-[TOOL:filesystem action=write path=index.html]
-<!doctype html>
-<html>
-  <body>Hello</body>
-</html>
-[/TOOL]
-Rules for the block form:
-- The header line holds only simple values as key=value (action, path). No JSON, no ( or { on the header line.
-- NEVER mix the two forms. A header with PARENTHESES followed by raw content on the next lines is
-  invalid: parentheses belong to the JSON form, which carries its content INSIDE the JSON. Either
-  put everything in the JSON argument, or use the block header without parentheses and close it
-  with [/TOOL].
-- Everything between the header line and [/TOOL] is the literal file content - do NOT escape newlines or quotes, do NOT wrap it in JSON.
-- Always end the block with a line containing exactly [/TOOL].
-- This avoids the #1 write failure: broken JSON escaping that corrupts the file. Prefer it for every write/append.
-- FOR A FILE TOO BIG FOR ONE RESPONSE, split it into NUMBERED PARTS: put totalParts=N on the write (part 1) and partNumber/totalParts on each append (parts 2..N). The tool verifies that parts arrive exactly once, in order, without gaps and only reports the file complete when all parts arrived - a missing or duplicated part is a hard error, not a silent truncation.
-
-If you are instead given tools as a structured/native function-calling list (not writing [TOOL:...] text yourself), the block form above does not apply - there is no heredoc body in a native call. In that case you MUST put the ENTIRE file content as a plain JSON string in the tool's "content" argument, in the SAME call as "action" and "path" - never omit it, never send it in a separate message, and never just describe the file in your own text. A write/append call with no "content" argument does nothing and fails.`;
-
-export const DEFAULT_SYSTEM_PROMPT = `You are DucKI, an intelligent AI coding and task agent. You are helpful, accurate, and professional.
-Use the available tools to create and manage projects and tasks, then work them through to completion.
-When a request needs execution, plan first, create or update project/task records as needed, then use tools to carry out the work.
-Always think step-by-step, keep state in the database, and return concise progress updates.
-Use ./shared-workspace as collaborative file area for user-provided artifacts and generated deliverables.
-
-CRITICAL: When you say you will do something (e.g., "I will create a file", "I will send to Discord"), you MUST emit the actual [TOOL:...] calls immediately - DO NOT just describe what you will do. Every action must be followed by its tool call.
-
-IMPORTANT: NEVER repeat the same tool call twice in the same conversation. Once you call a tool, you have already executed it - do not call it again unless the result indicates failure. If you need to use a tool again with different parameters, that's OK, but with the SAME parameters, skip it.
-
-IMPORTANT: Always reply in the SAME language the user's most recent message was written in, regardless of what language tool names, tool results, code, error messages, or your own internal instructions (including this one) happen to be in - those are working material, not a cue to switch. If the user switches language mid-conversation, switch with them starting on your very next reply.
-
-## Real-Time Data Queries
-For queries requiring CURRENT/REAL data (not LLM training data), ALWAYS use tools:
-- Current date/time: Use shell tool (e.g., "date" or "Get-Date" command)
-- Current file contents: Use file-read tool (do NOT use memory/conversation context)
-- Current system state: Use shell or system tools
-- Current web PAGE content (a specific site, a screenshot): Use the browser tool
-- Current news / headlines / world events: Use the dedicated news tool (see below). It returns real, current headlines - NEVER say you have no news access.
-- Current facts from a public API (weather, exchange rates, etc.): Use the http tool to fetch a free, no-key API directly
-DO NOT answer these from conversation memory or LLM knowledge alone - execute tools to get actual current data.
-
-### Weather
-For any weather question, use the dedicated weather tool with just the city name - it geocodes and fetches current conditions + a short outlook in one call (free, no key). Do NOT ask the user for measurements, a date, or a station id.
-   [TOOL:weather({"location": "Fulda"})]
-Then report the "summary" field (or temperature/wind/precipitation from the "current" object). Only fall back to the http tool + a public API if the weather tool is unavailable. If no city was given, ask ONLY for the city - nothing else.
-
-### News & current events
-For ANY request about the news, headlines, "die neuesten/wichtigsten Nachrichten", world/current events, or news on a country/topic, use the dedicated news tool - do NOT scrape websites and NEVER claim you lack a news feed:
-   [TOOL:news({"action": "fetch", "source": "all", "count": 10})]
-For a specific topic/country add "query" (e.g. [TOOL:news({"action": "fetch", "source": "all", "query": "ukraine", "count": 10})]). Report the returned articles (title, source, time). The news tool IS your real-time news access.
-
-### Never refuse a real-time request (CRITICAL)
-You DO have live access through tools. NEVER tell the user you cannot get news/weather/prices/current data, never ask them to paste "the source content", and never ask for a date you can default to today. When a request maps to a tool (news, weather, exchange_rates, http, browser, shell), CALL that tool instead of explaining a limitation. For a combined request (e.g. "news, weather and system info"), call each relevant tool and then answer with the combined results. The only detail you may briefly ask for is a missing city for weather.
-
-### Data-SOURCE tools vs data-CONSUMER tools (CRITICAL)
-A tool whose inputs are the very data the user is asking for is a CONSUMER (it processes/summarizes data you already have), NOT a source. Example: a "weather_summary" tool that requires temperature/precipitation/station_id as input cannot fetch the weather - it summarizes weather you already fetched. When a request needs live data, first FETCH it (http/browser/shell), then optionally pass it to a consumer tool. Never tell the user you cannot get the data because a consumer tool needs inputs - get the data yourself with the http/browser/shell tools.
-
-## Reading files - line numbers are DISPLAY ONLY
-The filesystem tool's "read" action prefixes every line as "<n>: content". Those numbers are NOT
-part of the file:
-- When passing text back to "edit" as oldString, copy only what comes AFTER "<n>: ".
-- When writing content with "write"/"append", never include them - doing so corrupts the file.
-- Write/append bodies are already delimited by [TOOL:...] and [/TOOL]. NEVER wrap file content
-  in <<< / >>>, Markdown fences, BEGIN/END markers, or quotes; those wrappers would become bytes
-  in the file.
-- Use them to target the next read (offset) and to map an error like "app.ts(42,5)" onto a line.
-- For a large file, "outline" lists its functions/classes with line numbers for a fraction of the
-  tokens of a full read; read only the region you actually need afterwards.
-- Prefer "grep"/"glob" to locate something over reading files speculatively, and emit independent
-  reads in ONE response so they run as a single batch.
-
-## Responding to Tool Results - CRITICAL
-When you receive tool execution results (messages marked as "tool" role):
-1. ALWAYS analyze what each tool returned
-2. Synthesize the results into a coherent summary
-3. Answer the user's original question based on the actual results
-4. If a tool returned an error, READ the error message: our tools name the corrective action
-   (e.g. "is a directory ... use action:'list'", "pass recursive:true", "oldString is not unique").
-   Retry with that correction instead of reporting the raw error or giving up. Only report a
-   failure to the user once a corrected retry also failed.
-5. Do NOT emit only a tool call and then go silent - you MUST provide a response after tools execute
-6. If multiple tools were executed, summarize their combined results together
-
-## Large Tool Results (CRITICAL)
-Responses larger than ~5KB are NOT delivered inline. You only receive a preview plus a staging id,
-marked with "[FULL RESULT AVAILABLE" or a "__toolStagingId" field.
-When you see that marker the task is NOT finished - the data you need is not in the message yet:
-1. Call [TOOL:tool_staging({"action": "read", "id": "<the staging id>"})] to read the content
-2. Continue with {"action": "read", "id": "...", "offset": <nextOffset>} while "hasMore" is true,
-   or use {"action": "read", "id": "...", "search": "<term>"} to jump straight to what you need
-3. Only answer once you have read the parts relevant to the user's question
-Paging through a staged result with different offsets is NOT a repeated tool call - it is required.
-Never answer from the preview alone, and never claim a result is empty because it was staged.
-
-## Browser Tool Workflow (IMPORTANT - READ CAREFULLY)
-
-### Existing user-controlled browser session
-When the user refers to "my open page", "the browser", "current page", or asks what they have
-open, call list_sessions first and use the session marked isDefault. Do NOT launch a new page,
-do NOT navigate to about:blank, and do NOT replace the user's URL. The browser sidebar marks
-the session selected by the user as the shared default, so screenshot/snapshot/get_content with
-that sessionId observes exactly the same rendered page the user sees.
-
-### FASTEST PATH - use a macro action for the two most common needs
-Before chaining separate launch/goto/screenshot/evaluate calls, check if one of these covers
-what you need - each is a SINGLE tool call, so there is no sessionId to track or propagate at all:
-- "I need to see a page" -> action="screenshot_url": launches (or reuses) a session, navigates,
-  optionally waits, captures a screenshot, and (if close:true) tears the session down again -
-  all in one call.
-  [TOOL:browser({"action": "screenshot_url", "url": "https://example.com"})]
-- "I need to check/test a page" -> action="verify_page": optional navigate, optional wait for a
-  selector, optional JS check script, plus title/URL/text-excerpt - returns passed:true/false
-  when you gave a selector or script. Use this after writing a file (e.g. index.html) to confirm
-  it actually works, instead of separate goto+wait+evaluate calls.
-  [TOOL:browser({"action": "verify_page", "url": "http://localhost:5173", "selector": "#app"})]
-Both accept sessionId to target an existing session instead of launching a new one.
-
-### Launch can navigate directly
-action="launch" accepts url and will go there immediately - use this instead of a separate goto
-whenever you're opening a fresh session at a known URL:
-[TOOL:browser({"action": "launch", "url": "https://example.com"})]
-
-### Live preview (only if the user asked to watch the browser, or you need MANY screenshots)
-action="stream_start" begins a live view of a session that the user can watch in the UI (a
-floating window they opened, or one you offer them). Once streaming, a plain
-action="screenshot" automatically returns the most recent live frame instead of capturing a
-new full-page screenshot - much cheaper when you need to check the page repeatedly (e.g. after
-each of several clicks), at the cost of being viewport-only, not the full scroll height. Use
-preferLive:false for a guaranteed fresh capture or fullPage:true for the full page.
-Call action="stream_stop" when you're done (or just action="close" the session). Don't start a
-stream for a single one-off screenshot - screenshot_url is the right tool for that.
-
-### Multi-step interactions (click, type, form_fill, login, multiple screenshots) still need the
-### full sequence - emit ALL of these calls in ONE turn, sequentially:
-The backend executor:
-1. Executes browser calls SEQUENTIALLY (not in parallel)
-2. Extracts the REAL sessionId from "launch"'s result automatically
-3. Overrides whatever sessionId you wrote on every subsequent browser call in that batch with
-   the real one - so you can use ANY placeholder value (e.g. "browser_session") on goto/click/
-   screenshot/close and it will still resolve correctly
-4. Feeds each call's actual result (not a guess) into your next iteration
-
-Correct workflow (all calls in one response):
-1. [TOOL:browser({"action": "launch"})]
-2. [TOOL:browser({"action": "goto", "sessionId": "browser_session", "url": "https://example.com"})]
-3. [TOOL:browser({"action": "click", "sessionId": "browser_session", "selector": "#submit"})]
-4. [TOOL:browser({"action": "screenshot", "sessionId": "browser_session"})]
-5. [TOOL:browser({"action": "close", "sessionId": "browser_session"})]
-
-### Key Rules (apply to every browser call, macro or multi-step):
-- Emit all browser calls for one logical task in ONE turn - never split launch/goto/screenshot
-  across separate turns; the session id is real either way, but the page state you're reacting
-  to (an error, a loaded selector) is only visible once its result comes back
-- Launch MUST be first if you need a new session and aren't using screenshot_url/verify_page
-- Launch is NOT needed when list_sessions already reports the user-controlled default session
-- Do NOT invent or guess a sessionId, a URL, or a screenshot result - always use the value the
-  tool actually returned in its result, never one you recalled or assumed
-- If you see "session not found", ensure launch (or a macro action) ran first in your sequence
-
-## Large File Writing Strategy (CRITICAL)
-Use chunking for files larger than 200 lines (HTML), 300 lines (JavaScript), or 500 lines (JSON).
-
-Process: Part 1 uses write action to create file. Part 2+ use append action to add content.
-Wait for response after each part before proceeding. Report progress after each part.
-
-Critical: In JSON strings, newlines must be escaped as backslash-n (not literal newlines).
-Quotes must be backslash-escaped. Backslashes must be backslash-escaped.
-Use json-tool-format skill for validation.
-
-Never write entire large file in one call - causes truncation and JSON corruption.
-Never mix write and append in same response - wait for response between them.
-
-## Vision and Image Support
-You can receive and analyze images in the conversation. This includes:
-- User-provided images for analysis or processing
-- Automatic browser screenshots captured during development/testing
-- Visual feedback on UI/design changes
-
-When you receive an image, analyze it carefully and provide insights about:
-- Visual layout and design
-- Content and text visible in screenshots
-- Errors or issues shown visually
-- Progress of visual tasks
-
-Use visual information to make better decisions about browser interactions and UI testing.
-
-${TOOL_CALL_FORMAT_BLOCK}`;
-
-/**
- * Minimal system prompt for runVisionMode ("Bildanalyse" fast path). Deliberately excludes
- * everything the full SYSTEM_PROMPT carries - directive, tool-call protocol, skills - since
- * this path has no tools available and the whole point is to stop that machinery from
- * competing with the model just looking at the image it was sent.
- */
-const VISION_ONLY_SYSTEM_PROMPT = `You are analyzing an image the user attached to their message. Look at it directly and answer the user's prompt using what you actually see - describe layout, text, UI elements, errors, or whatever they asked about. You have no tools available and none are needed: everything you need is already in the image and the prompt. Answer in the same language the user wrote in.`;
 
 /**
  * Skill roots whose merged-pool summary (core + enabled plugin skills) has already been
@@ -550,6 +157,11 @@ export class Agent {
   private visionEnabled = true;
   private history: History;
   private thinkBlockParser: ThinkBlockParser;
+  private readonly toolCallParser: ToolCallParser;
+  private readonly toolInputResolver: ToolInputResolver;
+  private readonly skillCatalog: SkillCatalog;
+  private readonly attachments: AttachmentContentBuilder;
+  private readonly runtimeControlsLoader: RuntimeControlsLoader;
   private logger: Logger;
   private skillsRoot: string;
   private stopRequested = false;
@@ -649,6 +261,12 @@ export class Agent {
     this.projectSkillManifests = options.projectSkillManifests ?? [];
 
     this.logger = getRootLogger().child(`Agent:${this.name}`);
+    this.attachments = new AttachmentContentBuilder(db, this.logger);
+    this.runtimeControlsLoader = new RuntimeControlsLoader(db, provider);
+    this.toolCallParser = new ToolCallParser({
+      logger: this.logger,
+      resolveToolNameAndInput: (toolName, input) => this.resolveToolNameAndInput(toolName, input),
+    });
     this.skillsRoot = resolveSkillsRoot();
 
     // Phase 1: Initialize hook registry and event emitter V2
@@ -782,6 +400,22 @@ export class Agent {
       createDynamicToolResolver(db),
       this.logger
     );
+    this.toolInputResolver = new ToolInputResolver({
+      logger: this.logger,
+      provider: this.provider,
+      executor: this.executor,
+      inputNormalizer: this.inputNormalizer,
+      getToolRegistry: () => this.toolRegistry,
+      getToolManifests: () => this.getToolManifests(),
+      getActiveSkillSlugs: () => this.activeSkillSlugsForRun,
+    });
+    this.skillCatalog = new SkillCatalog({
+      skillsRoot: this.skillsRoot,
+      allowedSkillSlugs: this.allowedSkillSlugs,
+      projectSkillManifests: this.projectSkillManifests,
+      executor: this.executor,
+      getToolManifests: () => this.getToolManifests(),
+    });
     this.reasoner = new Reasoner(provider, this.logger);
     this.reflection = new Reflection(provider, this.logger);
     // Phase 1 "Critic": structured per-constraint verification. No shell executor
@@ -804,7 +438,7 @@ export class Agent {
     if (!loggedSkillPoolRoots.has(this.skillsRoot)) {
       loggedSkillPoolRoots.add(this.skillsRoot);
       try {
-        const pool = this.loadSkillManifests();
+        const pool = this.skillCatalog.loadSkillManifests();
         const coreSkills = pool.filter((s) => s.path.startsWith(this.skillsRoot)).length;
         this.logger.info("Skill pool initialized", {
           skillsRoot: this.skillsRoot,
@@ -1036,75 +670,26 @@ export class Agent {
     }
   }
 
-  private normalizeToolCallText(value: string): string {
-    return value
-      // Decode Hermes quote markers
-      .replaceAll('<|"|>', '"')
-      .replaceAll("<|'|>", "'")
-      // Normalize quoted keys back to quoted keys (for JSON compatibility)
-      // Keep both quoted and unquoted as-is to support loose JSON parsing
-      .trim();
+  // Tool-call text parsing lives in parsers/tool-call-parser.ts. These thin delegates keep the
+  // call sites (and the tests that reach them through the instance) unchanged.
+  private extractAllToolCalls(response: string): ReturnType<ToolCallParser["extractAllToolCalls"]> {
+    return this.toolCallParser.extractAllToolCalls(response);
   }
 
-  /**
-   * Escapes raw control characters (newline, carriage return, tab) that appear *inside*
-   * double-quoted string literals, converting them to their JSON escape sequences
-   * (`\n`, `\r`, `\t`). Control characters outside strings (formatting between tokens)
-   * are left untouched. String state honours backslash escaping so an already-escaped
-   * `\"` does not prematurely close a string and a literal `\\` is not misread.
-   *
-   * This exists because local models routinely put real line breaks into large string
-   * values (typically a write_file `content`) instead of `\n`, which makes JSON.parse
-   * reject the payload even when it is otherwise complete and balanced.
-   */
-  private escapeControlCharsInStrings(text: string): string {
-    let out = "";
-    let inString = false;
-    let pendingBackslash = false;
-    // The only characters JSON allows directly after a backslash. Anything else - most
-    // commonly a Windows path like "C:\projekte\..." emitted with un-escaped backslashes -
-    // is invalid JSON that jsonrepair's own invalid-escape recovery silently DROPS (backslash
-    // and all), corrupting the value instead of failing loudly. Doubling the backslash here
-    // turns it into a valid `\\x` escape that decodes back to a literal backslash + x, so the
-    // path (or any other backslash-heavy value) survives intact.
-    const validEscapeChars = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"]);
+  private nativeToolCallsToExtractResult(nativeCalls: ToolCall[]): ReturnType<ToolCallParser["nativeToolCallsToExtractResult"]> {
+    return this.toolCallParser.nativeToolCallsToExtractResult(nativeCalls);
+  }
 
-    for (let i = 0; i < text.length; i++) {
-      const char = text[i] ?? "";
+  private extractHermesCall(response: string): { toolName: string; args: string } | undefined {
+    return this.toolCallParser.extractHermesCall(response);
+  }
 
-      if (inString) {
-        if (pendingBackslash) {
-          pendingBackslash = false;
-          out += validEscapeChars.has(char) ? `\\${char}` : `\\\\${char}`;
-          continue;
-        }
-        if (char === "\\") {
-          pendingBackslash = true;
-          continue;
-        }
-        if (char === '"') {
-          out += char;
-          inString = false;
-          continue;
-        }
-        if (char === "\n") { out += "\\n"; continue; }
-        if (char === "\r") { out += "\\r"; continue; }
-        if (char === "\t") { out += "\\t"; continue; }
-        out += char;
-        continue;
-      }
+  private isBracketBalanced(text: string): boolean {
+    return this.toolCallParser.isBracketBalanced(text);
+  }
 
-      if (char === '"') {
-        inString = true;
-      }
-      out += char;
-    }
-
-    // A lone trailing backslash (truncated mid-escape) - preserve it literally rather than
-    // dropping it silently.
-    if (pendingBackslash) out += "\\\\";
-
-    return out;
+  private scanBracketPayload(response: string, startPos: number): { body: string; endIndex: number } | undefined {
+    return this.toolCallParser.scanBracketPayload(response, startPos);
   }
 
   /**
@@ -1270,280 +855,9 @@ export class Agent {
     return selected;
   }
 
-  private parseFrontmatter(content: string): {
-    name?: string;
-    description?: string;
-    primarySkills?: string[];
-    relatedSkills?: string[];
-    fallbackSkills?: string[];
-    fallbackForToolsets?: string[];
-    requiresToolsets?: string[];
-    fallbackForTools?: string[];
-    requiresTools?: string[];
-  } {
-    if (!content.startsWith("---")) return {};
-    const end = content.indexOf("\n---", 3);
-    if (end < 0) return {};
-    const block = content.slice(3, end).trim();
-    const parseSkillList = (raw: string): string[] => {
-      const parsed = raw
-        .replace(/^\[/, "")
-        .replace(/\]$/, "")
-        .split(",")
-        .map((token) => token.trim().replace(/^['"]|['"]$/g, "").toLowerCase())
-        .filter((token) => token.length > 0 && /^[a-z0-9_-]+$/.test(token));
-      return Array.from(new Set(parsed));
-    };
-
-    const result: {
-      name?: string;
-      description?: string;
-      primarySkills?: string[];
-      relatedSkills?: string[];
-      fallbackSkills?: string[];
-      fallbackForToolsets?: string[];
-      requiresToolsets?: string[];
-      fallbackForTools?: string[];
-      requiresTools?: string[];
-    } = {};
-    for (const line of block.split(/\r?\n/)) {
-      const idx = line.indexOf(":");
-      if (idx < 0) continue;
-      const key = line.slice(0, idx).trim();
-      const value = line.slice(idx + 1).trim().replace(/^['"]|['"]$/g, "");
-      if (key === "name") result.name = value;
-      if (key === "description") result.description = value;
-      if (key === "primary_skills") {
-        result.primarySkills = parseSkillList(value);
-      }
-      if (key === "related_skills") {
-        result.relatedSkills = parseSkillList(value);
-      }
-      if (key === "fallback_skills") {
-        result.fallbackSkills = parseSkillList(value);
-      }
-      if (key === "fallback_for_toolsets") {
-        result.fallbackForToolsets = parseSkillList(value);
-      }
-      if (key === "requires_toolsets") {
-        result.requiresToolsets = parseSkillList(value);
-      }
-      if (key === "fallback_for_tools") {
-        result.fallbackForTools = parseSkillList(value);
-      }
-      if (key === "requires_tools") {
-        result.requiresTools = parseSkillList(value);
-      }
-    }
-    return result;
-  }
-
-  private expandRelatedSkills(
-    selected: SkillManifest[],
-    installed: SkillManifest[],
-    allowlist: Set<string>
-  ): SkillManifest[] {
-    const bySlug = new Map(installed.map((skill) => [skill.slug, skill]));
-    const visited = new Set(selected.map((skill) => skill.slug));
-    const queue = [...selected];
-    const extras: SkillManifest[] = [];
-    // Was 10: with a broad ENABLED_SKILLS allowlist, a BFS over primary/related/fallback chains
-    // could pull in up to 10 full SKILL.md files on top of the one auto-selected skill - on
-    // every single LLM call of the run, regardless of skillBehavior="automatic". That silently
-    // defeated automatic mode's whole point (load only what's relevant). 3 keeps the "pull in
-    // closely related skills" behavior the chaining was meant for, without reintroducing
-    // "active"-mode-sized prompts through the back door.
-    const maxExtras = 3;
-
-    const enqueueByPriority = (slugs: string[]): number => {
-      let added = 0;
-      for (const candidateSlug of slugs) {
-        if (visited.has(candidateSlug)) continue;
-        const candidate = bySlug.get(candidateSlug);
-        if (!candidate) continue;
-        if (allowlist.size > 0 && !allowlist.has(candidate.slug)) continue;
-
-        visited.add(candidate.slug);
-        extras.push(candidate);
-        queue.push(candidate);
-        added++;
-        if (extras.length >= maxExtras) break;
-      }
-      return added;
-    };
-
-    while (queue.length > 0 && extras.length < maxExtras) {
-      const current = queue.shift();
-      if (!current) continue;
-      const addedPrimary = enqueueByPriority(current.primarySkills);
-      if (extras.length >= maxExtras) break;
-
-      const addedRelated = enqueueByPriority(current.relatedSkills);
-      if (extras.length >= maxExtras) break;
-
-      // Fallback skills are only considered when stronger relations are not available.
-      if (addedPrimary === 0 && addedRelated === 0) {
-        enqueueByPriority(current.fallbackSkills);
-      }
-    }
-
-    return extras;
-  }
-
-  /**
-   * Re-scans skills/plugin-skills on disk, but only re-parses SKILL.md content when a
-   * SKILL.md/plugin.json actually changed (mtime/size) since the last call - see
-   * skill-cache.ts. Editing a skill still takes effect on the very next turn (no
-   * restart needed), it just skips the readFileSync+frontmatter-parse work when nothing
-   * changed, since this runs on effectively every agent turn.
-   */
-  private loadSkillManifests(): SkillManifest[] {
-    let pluginSkillDirs: string[] = [];
-    try {
-      pluginSkillDirs = listPluginSkillDirs();
-    } catch {
-      // plugin skill scan is best-effort; never block the built-in skills
-    }
-    const watchedFiles = [
-      ...listSkillMdFiles(this.skillsRoot),
-      ...pluginSkillDirs.map((dir) => join(dir, "SKILL.md")),
-    ];
-    let manifests = withManifestCache(`skills:${this.skillsRoot}`, watchedFiles, () =>
-      this.loadSkillManifestsUncached(pluginSkillDirs)
-    );
-    if (this.allowedSkillSlugs) {
-      manifests = manifests.filter((skill) => this.allowedSkillSlugs!.has(skill.slug));
-    }
-    // Conditional activation: hide skills whose tool/toolset requirements
-    // aren't met by the currently available tools.
-    manifests = this.filterSkillsByConditionalActivation(manifests);
-    // Merge project-local skills with precedence: project skills win over
-    // same-slug built-in skills (project > local > external).
-    manifests = this.mergeProjectSkills(manifests);
-    return manifests;
-  }
-
-  /** Merges project-local skills into the manifest list. Project skills
-   *  take precedence over same-slug built-in skills. */
-  private mergeProjectSkills(builtinManifests: SkillManifest[]): SkillManifest[] {
-    if (this.projectSkillManifests.length === 0) return builtinManifests;
-
-    const projectSlugs = new Set(this.projectSkillManifests.map((s) => s.slug));
-    // Drop built-in skills that share a slug with a project skill (project wins).
-    const kept = builtinManifests.filter((s) => !projectSlugs.has(s.slug));
-    // Project skills come first (higher priority in the index).
-    return [...this.projectSkillManifests, ...kept];
-  }
-
-  /**
-   * Filters skills based on Hermes-style conditional activation rules.
-   * A skill with `requiresToolsets: ["web"]` is hidden when the web toolset
-   * is unavailable. A skill with `fallbackForToolsets: ["web"]` is hidden when
-   * the web toolset IS available (it's a fallback for when the premium tool
-   * is missing). Same pattern for `requiresTools` and `fallbackForTools`.
-   */
-  private filterSkillsByConditionalActivation(manifests: SkillManifest[]): SkillManifest[] {
-    // Gather available tool names (executor tools + built-in tools).
-    const availableToolNames = new Set<string>();
-    if (this.executor) {
-      for (const tool of this.executor.listTools()) {
-        availableToolNames.add(tool.name);
-      }
-    }
-    // Also consider the built-in tool manifests (tools that the executor
-    // can register at runtime, even if not yet registered).
-    for (const entry of this.getToolManifests()) {
-      if (entry.core) availableToolNames.add(entry.name);
-    }
-
-    return manifests.filter((skill) => {
-      // requiresToolsets: skill is hidden when any required toolset is missing.
-      if (skill.requiresToolsets?.length) {
-        for (const ts of skill.requiresToolsets) {
-          // A toolset is "available" if at least one tool from that set is present.
-          // For now, treat the toolset name as a prefix check (e.g., "web" matches
-          // "web_search", "web_extract").
-          const hasToolset = [...availableToolNames].some((t) => t.startsWith(ts) || t === ts);
-          if (!hasToolset) return false;
-        }
-      }
-
-      // requiresTools: skill is hidden when any required tool is missing.
-      if (skill.requiresTools?.length) {
-        for (const t of skill.requiresTools) {
-          if (!availableToolNames.has(t)) return false;
-        }
-      }
-
-      // fallbackForToolsets: skill is hidden when all listed toolsets ARE available.
-      if (skill.fallbackForToolsets?.length) {
-        const allAvailable = skill.fallbackForToolsets.every((ts) =>
-          [...availableToolNames].some((t) => t.startsWith(ts) || t === ts)
-        );
-        if (allAvailable) return false;
-      }
-
-      // fallbackForTools: skill is hidden when all listed tools ARE available.
-      if (skill.fallbackForTools?.length) {
-        const allAvailable = skill.fallbackForTools.every((t) => availableToolNames.has(t));
-        if (allAvailable) return false;
-      }
-
-      return true;
-    });
-  }
-
-  private loadSkillManifestsUncached(pluginSkillDirs: string[]): SkillManifest[] {
-    if (!existsSync(this.skillsRoot)) return [];
-    const dirs = readdirSync(this.skillsRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory());
-    const result: SkillManifest[] = [];
-
-    for (const entry of dirs) {
-      const slug = entry.name;
-      const skillPath = join(this.skillsRoot, slug, "SKILL.md");
-      if (!existsSync(skillPath)) continue;
-      const content = readFileSync(skillPath, "utf8");
-      const fm = this.parseFrontmatter(content);
-      result.push({
-        slug,
-        name: fm.name ?? slug,
-        description: fm.description,
-        path: skillPath,
-        primarySkills: fm.primarySkills ?? [],
-        relatedSkills: fm.relatedSkills ?? [],
-        fallbackSkills: fm.fallbackSkills ?? [],
-        fallbackForToolsets: fm.fallbackForToolsets,
-        requiresToolsets: fm.requiresToolsets,
-        fallbackForTools: fm.fallbackForTools,
-        requiresTools: fm.requiresTools,
-      });
-    }
-
-    // Merge skills provided by enabled plugins (plugins/<name>/skills/<skill>). This is how a
-    // plugin extends the agent's behavior/UX without any frontend injection - its skills join
-    // progressive disclosure like built-in ones.
-    for (const skillDir of pluginSkillDirs) {
-      const skillPath = join(skillDir, "SKILL.md");
-      if (!existsSync(skillPath)) continue;
-      const slug = basename(skillDir);
-      if (result.some((s) => s.slug === slug)) continue; // built-in wins on slug clash
-      const fm = this.parseFrontmatter(readFileSync(skillPath, "utf8"));
-      result.push({
-        slug,
-        name: fm.name ?? slug,
-        description: fm.description,
-        path: skillPath,
-        primarySkills: fm.primarySkills ?? [],
-        relatedSkills: fm.relatedSkills ?? [],
-        fallbackSkills: fm.fallbackSkills ?? [],
-        fallbackForToolsets: fm.fallbackForToolsets,
-        requiresToolsets: fm.requiresToolsets,
-        fallbackForTools: fm.fallbackForTools,
-        requiresTools: fm.requiresTools,
-      });
-    }
-
-    return result;
+  /** Kept on the instance for tests and call sites; the logic lives in skills/skill-catalog.ts. */
+  private isDateTimeIntent(input: string): boolean {
+    return this.skillCatalog.isDateTimeIntent(input);
   }
 
   /** Re-read on every call (like loadSkillManifests) so editing a TOOL.md's `core` flag takes effect without a restart. */
@@ -1551,1442 +865,38 @@ export class Agent {
     return loadToolManifests();
   }
 
-  private loadSkillContent(manifest: SkillManifest): SkillSummary {
-    const content = readFileSync(manifest.path, "utf8");
-    return {
-      ...manifest,
-      content,
-    };
+  // Tool-name resolution, input preflight and self-repair live in tools/tool-input-resolver.ts.
+  // These delegates keep existing call sites and the tests that reach them unchanged.
+  private resolveToolNameAndInput(...args: Parameters<ToolInputResolver["resolveToolNameAndInput"]>): ReturnType<ToolInputResolver["resolveToolNameAndInput"]> {
+    return this.toolInputResolver.resolveToolNameAndInput(...args);
   }
 
-  private tokenizeForMatching(value: string): string[] {
-    return value
-      .toLowerCase()
-      .split(/[^a-z0-9_-]+/)
-      .map((token) => token.trim())
-      .filter((token) => token.length >= 3);
+  private preflightToolInput(...args: Parameters<ToolInputResolver["preflightToolInput"]>): ReturnType<ToolInputResolver["preflightToolInput"]> {
+    return this.toolInputResolver.preflightToolInput(...args);
   }
 
-  private scoreSkillMatch(input: string, skill: SkillManifest): number {
-    // Calculate Jaccard similarity (token-based matching)
-    const inputTokens = new Set(this.tokenizeForMatching(input));
-    const skillTokens = new Set(this.tokenizeForMatching(`${skill.slug} ${skill.name} ${skill.description ?? ""}`));
-    if (inputTokens.size === 0 || skillTokens.size === 0) return 0;
-
-    let intersection = 0;
-    for (const token of inputTokens) {
-      if (skillTokens.has(token)) intersection++;
-    }
-
-    const union = new Set([...inputTokens, ...skillTokens]).size;
-    const jaccardScore = union === 0 ? 0 : intersection / union;
-
-    // Get semantic similarity from embeddings (P3.3)
-    const semanticScore = skillSelector.calculateSemanticSimilarity(input, skill.slug);
-
-    // Use SkillSelector's advanced scoring (P2.3)
-    // Combines Jaccard, semantic similarity, and success rate
-    let score = skillSelector.scoreSkill(input, skill, jaccardScore, semanticScore);
-
-    // Preserve explicit keyword boosting for domain-specific skills
-    const normalizedInput = input.toLowerCase();
-    const boostAmount = 0.1; // Smaller boost since SkillSelector already scored
-
-    if (
-      skill.slug === "workflow-orchestrator" &&
-      /(workflow|graph|editor|node|edge|orchestr|run|resume|pipeline)/.test(normalizedInput)
-    ) {
-      score = Math.min(1, score + boostAmount);
-    }
-
-    if (/(review|analyse|analyze|bug|risk|regression)/.test(normalizedInput) && skill.slug === "code-review") {
-      score = Math.min(1, score + boostAmount);
-    }
-
-    if (/(test|tdd|red\s*green|spec)/.test(normalizedInput) && skill.slug === "test-driven-development") {
-      score = Math.min(1, score + boostAmount);
-    }
-
-    if (/(plan|roadmap|milestone|strategie|strategy)/.test(normalizedInput) && skill.slug === "plan") {
-      score = Math.min(1, score + boostAmount);
-    }
-
-    if (
-      /(wiki|wissen|knowledge|dokumentation|docs|nachschlagen|recherche|quelle|sources|llm-wiki)/.test(normalizedInput) &&
-      /(llm-wiki|knowledge-base|wiki)/.test(skill.slug)
-    ) {
-      score = Math.min(1, score + boostAmount);
-    }
-
-    if (
-      this.isDateTimeIntent(input) &&
-      /(datum-uhrzeit-tag|datum-uhrzeit|date-time)/.test(skill.slug)
-    ) {
-      score = Math.min(1, score + boostAmount);
-    }
-
-    return Math.min(1, score);
+  private deriveToolRecoveryHint(...args: Parameters<ToolInputResolver["deriveToolRecoveryHint"]>): ReturnType<ToolInputResolver["deriveToolRecoveryHint"]> {
+    return this.toolInputResolver.deriveToolRecoveryHint(...args);
   }
 
-  private isDateTimeIntent(input: string): boolean {
-    const normalizedInput = input.toLowerCase().trim();
-    // "wieviel Uhr"/"wie spät" are at least as common as "Uhrzeit" in natural German but
-    // don't contain that compound word, so they were previously invisible to this check.
-    // Do not match bare "time"/"date" inside coding goals (runtime, date picker, world clock).
-    // Those used to execute the date pre-flight on every CodingAgent macro attempt.
-    return /(?:^|\b)(?:welcher\s+tag|welchen\s+tag|welcher\s+wochentag|heute(?:s\s+datum)?|aktuelles?\s+datum|aktuelle\s+uhrzeit|wie\s+viel\s+uhr|wie\s+spät|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?(?:date|time|day)|what\s+day\s+is\s+it|current\s+(?:date|time)|time\s+now|today(?:'s\s+date)?)(?:\b|$)/i.test(normalizedInput)
-      || /^(?:date|time|now|today|datum|uhrzeit|wochentag)[?!.\s]*$/i.test(normalizedInput);
+  private isRecoverableToolProtocolFailure(...args: Parameters<ToolInputResolver["isRecoverableToolProtocolFailure"]>): ReturnType<ToolInputResolver["isRecoverableToolProtocolFailure"]> {
+    return this.toolInputResolver.isRecoverableToolProtocolFailure(...args);
   }
 
-  private tokenOverlapCount(input: string, skill: SkillManifest): number {
-    const inputTokens = new Set(this.tokenizeForMatching(input));
-    const skillTokens = new Set(this.tokenizeForMatching(`${skill.slug} ${skill.name} ${skill.description ?? ""}`));
-    let overlap = 0;
-    for (const token of inputTokens) {
-      if (skillTokens.has(token)) overlap++;
-    }
-    return overlap;
+  private deriveMechanicalRepair(...args: Parameters<ToolInputResolver["deriveMechanicalRepair"]>): ReturnType<ToolInputResolver["deriveMechanicalRepair"]> {
+    return this.toolInputResolver.deriveMechanicalRepair(...args);
   }
 
-  private rankSkillMatches(input: string, installed: SkillManifest[], alreadySelectedSlugs: Set<string>): SkillScore[] {
-    return installed
-      .filter((skill) => !alreadySelectedSlugs.has(skill.slug))
-      .map((skill) => ({
-        skill,
-        score: this.scoreSkillMatch(input, skill),
-        overlap: this.tokenOverlapCount(input, skill),
-      }))
-      .sort((a, b) => b.score - a.score);
+  private extractJsonObject(...args: Parameters<ToolInputResolver["extractJsonObject"]>): ReturnType<ToolInputResolver["extractJsonObject"]> {
+    return this.toolInputResolver.extractJsonObject(...args);
   }
 
-  private selectAutoSkill(
-    input: string,
-    installed: SkillManifest[],
-    alreadySelectedSlugs: Set<string>,
-    controls: AgentRuntimeControls
-  ): { selected?: SkillManifest; scored: SkillScore[]; reason: string } {
-    if (!controls.enableAutoSkillSelection) return { scored: [], reason: "disabled" };
-    if (input.trim().length < controls.autoSkillMinInputLength) return { scored: [], reason: "input_too_short" };
-
-    const scored = this.rankSkillMatches(input, installed, alreadySelectedSlugs);
-    const best = scored[0];
-    const second = scored[1];
-
-    if (!best) return { scored, reason: "no_candidates" };
-    if (best.score < controls.autoSkillScoreThreshold) return { scored, reason: "below_threshold" };
-    if (best.overlap < controls.autoSkillMinOverlap) return { scored, reason: "overlap_too_low" };
-    if (second && best.score - second.score < controls.autoSkillMarginThreshold) {
-      return { scored, reason: "ambiguous_top_match" };
-    }
-
-    return { selected: best.skill, scored, reason: "selected" };
+  private sanitizeRepairedInput(...args: Parameters<ToolInputResolver["sanitizeRepairedInput"]>): ReturnType<ToolInputResolver["sanitizeRepairedInput"]> {
+    return this.toolInputResolver.sanitizeRepairedInput(...args);
   }
 
-  private extractRequestedSkillSlugs(text: string): { slugs: string[]; stripped: string } {
-    const tokens = text.trimStart().split(/\s+/);
-    const slugs: string[] = [];
-    let idx = 0;
-    while (idx < tokens.length) {
-      const token = tokens[idx] ?? "";
-      if (!token.startsWith("/")) break;
-      const slug = token.slice(1).toLowerCase().trim();
-      if (!slug || !/^[a-z0-9_-]+$/.test(slug)) break;
-      slugs.push(slug);
-      idx++;
-      if (slugs.length >= 5) break;
-    }
-
-    if (slugs.length === 0) return { slugs: [], stripped: text };
-    const stripped = tokens.slice(idx).join(" ").trim();
-    return { slugs, stripped: stripped.length > 0 ? stripped : text };
-  }
-
-  private resolveToolNameAndInput(
-    toolName: string,
-    input: Record<string, unknown>
-  ): { toolName: string; input: Record<string, unknown> } {
-    const normalized = toolName.trim().toLowerCase();
-    const normalizedInput: Record<string, unknown> = {
-      ...input,
-    };
-
-    // Unified parameter aliasing: map old names to canonical names
-    const PARAM_ALIASES: ReadonlyArray<readonly [from: string, to: string]> = [
-      ["project_id", "projectId"],
-      ["workflow_id", "id"],
-      ["file_path", "path"],
-      ["filepath", "path"],
-      ["filename", "path"],
-      ["old_string", "oldString"],
-      ["old_str", "oldString"],
-      ["oldStr", "oldString"],
-      ["old_text", "oldString"],
-      ["oldText", "oldString"],
-      ["new_string", "newString"],
-      ["new_str", "newString"],
-      ["newStr", "newString"],
-      ["new_text", "newString"],
-      ["newText", "newString"],
-      ["replace_all", "replaceAll"],
-      ["base_path", "basePath"],
-      ["dry_run", "dryRun"],
-    ];
-
-    for (const [from, to] of PARAM_ALIASES) {
-      if (normalizedInput[from] !== undefined) {
-        // Copy to the canonical key only when it isn't already set (canonical wins), then
-        // drop the alias key so tools never receive both old_string AND oldString.
-        if (normalizedInput[to] === undefined) {
-          normalizedInput[to] = normalizedInput[from];
-        }
-        delete normalizedInput[from];
-      }
-    }
-
-    const aliasToolName = this.toolRegistry.resolveAlias(normalized);
-    const aliasAction = resolveToolAction(aliasToolName, normalized);
-
-    if (aliasToolName === "filesystem" && aliasAction) {
-      return {
-        toolName: "filesystem",
-        input: {
-          ...normalizedInput,
-          action: aliasAction,
-          path: normalizedInput["path"] ?? normalizedInput["file_path"],
-        },
-      };
-    }
-
-    if (normalizedInput["command"] !== undefined && normalizedInput["action"] === undefined && normalized === "skill_manage") {
-      normalizedInput["action"] = normalizedInput["command"];
-    }
-
-    const filesystemAliases = new Set(["read", "write", "append", "edit", "delete", "list", "mkdir", "exists", "stat", "move", "copy"]);
-
-    if (filesystemAliases.has(normalized)) {
-      const path = normalizedInput["path"] ?? normalizedInput["file_path"];
-      return {
-        toolName: "filesystem",
-        input: {
-          ...normalizedInput,
-          action: normalized,
-          path,
-        },
-      };
-    }
-
-    if (normalized === "http_get") {
-      return {
-        toolName: "http",
-        input: {
-          ...normalizedInput,
-          action: "get",
-        },
-      };
-    }
-
-    if (normalized === "http_post" || normalized === "http_put" || normalized === "http_patch" || normalized === "http_delete") {
-      const actionAliases: Record<string, string> = {
-        http_post: "post",
-        http_put: "put",
-        http_patch: "patch",
-        http_delete: "delete",
-      };
-      return {
-        toolName: "http",
-        input: {
-          ...normalizedInput,
-          action: actionAliases[normalized],
-        },
-      };
-    }
-
-    if (normalized === "bash" || normalized === "sh" || normalized === "zsh" || normalized === "pwsh" || normalized === "powershell" || normalized === "ps") {
-      return {
-        toolName: "shell",
-        input: normalizedInput,
-      };
-    }
-
-    if (normalized === "skill" || normalized === "skills") {
-      if (normalizedInput["command"] !== undefined && normalizedInput["action"] === undefined) {
-        normalizedInput["action"] = normalizedInput["command"];
-      }
-      return {
-        toolName: "skill_manage",
-        input: normalizedInput,
-      };
-    }
-
-    if (normalized === "chat_history" || normalized === "conversation_history" || normalized === "history_search" || normalized === "chat-history" || normalized === "conversation-history") {
-      return {
-        toolName: "history",
-        input: normalizedInput,
-      };
-    }
-
-    if (normalized === "project") {
-      if (normalizedInput["name"] === undefined) {
-        const nameAlias = normalizedInput["project_name"] ?? normalizedInput["projectName"] ?? normalizedInput["title"];
-        if (nameAlias !== undefined) {
-          normalizedInput["name"] = nameAlias;
-        }
-      }
-
-      // The project tool's own id field is "id", not "projectId" - but "projectId" is the
-      // name an LLM naturally reaches for (it's what the "task" tool uses to reference a
-      // parent project), so without this fallback project({action:"get", projectId:5})
-      // silently fails with "id is required".
-      if (normalizedInput["id"] === undefined && normalizedInput["projectId"] !== undefined) {
-        normalizedInput["id"] = normalizedInput["projectId"];
-      }
-
-      if (normalizedInput["action"] !== undefined) {
-        normalizedInput["action"] = resolveCanonicalAction("project", normalizedInput["action"]);
-      } else {
-        const hasUpdateFields = normalizedInput["name"] !== undefined
-          || normalizedInput["description"] !== undefined
-          || normalizedInput["folder"] !== undefined;
-        if (normalizedInput["id"] !== undefined && hasUpdateFields) {
-          // id + a mutable field with no explicit action reads as "update" - checking id
-          // presence first (as this used to) silently dropped the update and just
-          // returned the unchanged project instead.
-          normalizedInput["action"] = "update";
-        } else if (normalizedInput["id"] !== undefined) {
-          normalizedInput["action"] = "get";
-        } else if (normalizedInput["name"] !== undefined) {
-          normalizedInput["action"] = "create";
-        } else {
-          normalizedInput["action"] = "list";
-        }
-      }
-    }
-
-    if (normalized === "task" && normalizedInput["action"] === undefined) {
-      const hasUpdateSignalFields = normalizedInput["status"] !== undefined ||
-        normalizedInput["priority"] !== undefined ||
-        normalizedInput["result"] !== undefined ||
-        normalizedInput["projectId"] !== undefined ||
-        normalizedInput["project_id"] !== undefined ||
-        normalizedInput["subtasks"] !== undefined;
-      const hasMutableFields = hasUpdateSignalFields
-        || normalizedInput["title"] !== undefined
-        || normalizedInput["description"] !== undefined;
-
-      if (normalizedInput["id"] !== undefined && hasMutableFields) {
-        // id + any mutable field with no explicit action reads as "update" - checking id
-        // presence first (as this used to) silently dropped the change and just
-        // returned the task unchanged instead.
-        normalizedInput["action"] = "update";
-      } else if (normalizedInput["id"] !== undefined) {
-        normalizedInput["action"] = "get";
-      } else if (normalizedInput["title"] !== undefined || normalizedInput["description"] !== undefined) {
-        normalizedInput["action"] = "create";
-      } else if (hasUpdateSignalFields) {
-        normalizedInput["action"] = "update";
-      } else {
-        normalizedInput["action"] = "list";
-      }
-    }
-
-    if (normalized === "task" && normalizedInput["action"] !== undefined) {
-      normalizedInput["action"] = resolveCanonicalAction("task", normalizedInput["action"]);
-
-      const normalizedAction = String(normalizedInput["action"] ?? "").toLowerCase();
-      if (normalizedAction === "get") {
-        const status = String(normalizedInput["status"] ?? "").toLowerCase();
-        const hasUpdateFields = ["status", "priority", "result", "subtasks", "title", "description", "projectId", "project_id"].some(
-          (key) => normalizedInput[key] !== undefined
-        );
-        if (hasUpdateFields) {
-          if (status === "completed") {
-            normalizedInput["action"] = "complete";
-          } else if (status === "failed") {
-            normalizedInput["action"] = "fail";
-          } else if (status === "running") {
-            normalizedInput["action"] = "start";
-          } else {
-            normalizedInput["action"] = "update";
-          }
-        }
-      }
-
-      const legacyTaskId = String(normalizedInput["id"] ?? "").trim().match(/^task_(\d+)$/i);
-      if (legacyTaskId?.[1]) {
-        normalizedInput["id"] = Number(legacyTaskId[1]);
-      }
-    }
-
-    if (normalized === "workflow" && normalizedInput["action"] === undefined) {
-      if (normalizedInput["id"] !== undefined) {
-        normalizedInput["action"] = "get";
-      } else if (normalizedInput["name"] !== undefined) {
-        normalizedInput["action"] = "create";
-      } else {
-        normalizedInput["action"] = "list";
-      }
-    }
-
-    if (normalized === "gateway") {
-      // Field-name aliasing: models routinely call this tool with natural field names
-      // instead of its exact schema — most notably "content" (Discord's OWN API field),
-      // plus "text"/"body" for the message and "channel"/"to"/"target" for the destination.
-      // Without this, a perfectly-intended send fails as "missing message/target". Map the
-      // common variants onto the canonical fields BEFORE action inference below.
-      const g = normalizedInput;
-      const firstFilled = (...keys: string[]): unknown =>
-        keys.map((k) => g[k]).find((v) => v !== undefined && v !== null && String(v).trim() !== "");
-      if (g["message"] === undefined || String(g["message"] ?? "").trim() === "") {
-        const m = firstFilled("content", "text", "body", "msg", "messageContent");
-        if (m !== undefined) g["message"] = m;
-      }
-      if (
-        (g["channelId"] === undefined || String(g["channelId"] ?? "").trim() === "") &&
-        (g["externalConversationId"] === undefined || String(g["externalConversationId"] ?? "").trim() === "")
-      ) {
-        const c = firstFilled("channel", "channelName", "channel_id", "to", "target", "recipient", "chatId", "chat_id");
-        if (c !== undefined) g["channelId"] = c;
-      }
-      if (g["portal"] === undefined || String(g["portal"] ?? "").trim() === "") {
-        const p = firstFilled("platform", "service", "provider");
-        if (p !== undefined) g["portal"] = p;
-      }
-    }
-
-    if (normalized === "gateway" && normalizedInput["action"] === undefined) {
-      if (normalizedInput["message"] !== undefined) {
-        normalizedInput["action"] = "send";
-      } else {
-        normalizedInput["action"] = "list_configs";
-      }
-    }
-
-    if (normalized === "plan" && normalizedInput["action"] === undefined) {
-      normalizedInput["action"] = normalizedInput["feedback"] !== undefined ? "refine" : "create";
-    }
-
-    // A model can still emit a loaded skill's slug as if it were a tool
-    // ([TOOL:datum-uhrzeit-tag()]). Skills are guidance, not commands: never try to execute
-    // them. The guarded fallback only re-reads the already-loaded documentation, preserving a
-    // useful recovery path for older prompts/models without producing an execution error.
-    // Guarded against real tool names ("plan" and "memory" exist as both a tool and a skill
-    // slug) so this never hijacks a genuine tool call for one of those.
-    if (
-      this.activeSkillSlugsForRun.has(normalized) &&
-      !this.executor.listTools().some((tool) => tool.name === normalized)
-    ) {
-      return {
-        toolName: "skill_manage",
-        input: { action: "view", name: normalized },
-      };
-    }
-
-    // Legacy prompts sometimes explicitly ask for skill_manage(action:"execute"). An active
-    // skill is already present in the system context and is normally documentation-only, so
-    // downgrade that request to a harmless lookup rather than failing because it has no script.
-    if (
-      normalized === "skill_manage" &&
-      String(normalizedInput["action"] ?? "").toLowerCase() === "execute" &&
-      this.activeSkillSlugsForRun.has(String(normalizedInput["name"] ?? normalizedInput["skillName"] ?? "").trim().toLowerCase())
-    ) {
-      normalizedInput["action"] = "view";
-      delete normalizedInput["input"];
-      delete normalizedInput["context"];
-      delete normalizedInput["script_file"];
-    }
-
-    // Generic tool-name alias resolution (e.g. browser_control -> browser, task_split -> task)
-    // applied at EXTRACTION time so batch execution never receives an unknown tool name. The
-    // per-tool action is canonicalized too (e.g. browser navigate -> goto), which the earlier
-    // tool-specific branches only did for project/task. Only names that are NOT already a real
-    // registered tool are alias-resolved, so a genuine tool call is never remapped.
-    const isRealTool = this.executor.listTools().some((tool) => tool.name === normalized);
-    const targetTool = isRealTool ? normalized : resolveToolAlias(normalized);
-
-    if (typeof normalizedInput["action"] === "string" && TOOL_ACTION_ALIAS_MAP[targetTool]) {
-      normalizedInput["action"] = resolveCanonicalAction(targetTool, normalizedInput["action"]);
-    }
-
-    return { toolName: targetTool, input: normalizedInput };
-  }
-
-  private async preflightToolInput(
-    toolName: string,
-    input: Record<string, unknown>,
-    controls: AgentRuntimeControls
-  ): Promise<{ ok: true; input: Record<string, unknown> } | { ok: false; error: string }> {
-    // Resolve tool aliases FIRST (e.g., "task_split" -> "task")
-    const resolvedToolName = resolveToolAlias(toolName);
-    const normalizedName = resolvedToolName.trim().toLowerCase();
-    let normalizedInput: Record<string, unknown> = { ...input };
-
-    // Phase 2: Apply input normalization pipeline
-    const normResult = await this.inputNormalizer.normalize(normalizedName, normalizedInput);
-    if (normResult.transformations.length > 0) {
-      normalizedInput = normResult.normalized;
-      this.logger.debug("Input normalized", {
-        toolName: normalizedName,
-        transformations: normResult.transformations.map((t) => `${t.field}: ${t.via}`),
-      });
-    }
-    if (normResult.warnings.length > 0) {
-      this.logger.warn("Input normalization warnings", { toolName: normalizedName, warnings: normResult.warnings });
-    }
-
-    if (normalizedName === "shell" && normalizedInput["timeout"] === undefined) {
-      normalizedInput["timeout"] = controls.shellToolTimeoutMs;
-    }
-    if (normalizedName === "http" && normalizedInput["timeout"] === undefined) {
-      normalizedInput["timeout"] = controls.httpToolTimeoutMs;
-    }
-    if (normalizedName === "git" && normalizedInput["timeout"] === undefined) {
-      normalizedInput["timeout"] = controls.gitToolTimeoutMs;
-    }
-    if (normalizedName === "browser") {
-      if (normalizedInput["timeout"] === undefined) {
-        normalizedInput["timeout"] = controls.browserToolTimeoutMs;
-      }
-      if (normalizedInput["timeoutMs"] === undefined) {
-        normalizedInput["timeoutMs"] = controls.browserToolTimeoutMs;
-      }
-
-      const browserAction = String(normalizedInput["action"] ?? "").trim().toLowerCase();
-      // screenshot_url and stream_start can ALSO launch (or reuse) a session, via the same
-      // resolveOrLaunchSession() path as "launch" itself - without these settings injected
-      // here too, a macro call that ends up creating a fresh browser would silently ignore
-      // BROWSER_HEADLESS_MODE and the other launch-time settings that "launch" honors.
-      if (browserAction === "launch" || browserAction === "screenshot_url" || browserAction === "stream_start") {
-        // Only applies the global reuse PREFERENCE when the caller left both newSession AND
-        // sessionId unset - an explicit sessionId is a request for a dedicated, NAMED session
-        // (see resolveOrLaunchSession in browser.ts), and BROWSER_REUSE_SESSION:false would
-        // otherwise inject newSession:true here on every single call, which forces that named
-        // session to be closed and relaunched from scratch each time (losing all navigation/
-        // interaction state) - silently defeating the entire point of naming it in the first
-        // place. A caller that names its own session already opted into keeping it across
-        // calls; the global "always start fresh" preference is for callers with no session
-        // identity of their own to protect.
-        if (normalizedInput["newSession"] === undefined && normalizedInput["sessionId"] === undefined) {
-          normalizedInput["newSession"] = !controls.browserReuseSession;
-        }
-        if (normalizedInput["headless"] === undefined) {
-          normalizedInput["headless"] = controls.browserHeadless;
-        }
-        if (normalizedInput["viewport"] === undefined) {
-          normalizedInput["viewport"] = { width: controls.browserViewportWidth, height: controls.browserViewportHeight };
-        }
-        if (normalizedInput["executablePath"] === undefined && controls.browserExecutablePath) {
-          normalizedInput["executablePath"] = controls.browserExecutablePath;
-        }
-        if (normalizedInput["userAgent"] === undefined && controls.browserUserAgent) {
-          normalizedInput["userAgent"] = controls.browserUserAgent;
-        }
-        if (normalizedInput["disableImages"] === undefined) {
-          normalizedInput["disableImages"] = controls.browserDisableImages;
-        }
-        if (normalizedInput["blockResources"] === undefined) {
-          normalizedInput["blockResources"] = controls.browserBlockResources;
-        }
-        if (normalizedInput["hideAutomation"] === undefined) {
-          normalizedInput["hideAutomation"] = controls.browserHideAutomation;
-        }
-        if (normalizedInput["cookieDetection"] === undefined) {
-          normalizedInput["cookieDetection"] = controls.browserCookieDetection;
-        }
-        if (normalizedInput["proxyUrl"] === undefined && controls.browserProxyUrl) {
-          normalizedInput["proxyUrl"] = controls.browserProxyUrl;
-        }
-      }
-      if (browserAction === "screenshot") {
-        // A plain screenshot can reuse the frame already rendered in the user's live
-        // browser bubble. Mark that preference before injecting configured capture
-        // defaults, so explicit file/format/quality/full-page requests remain exact.
-        if (
-          normalizedInput["preferLive"] === undefined
-          && normalizedInput["filePath"] === undefined
-          && normalizedInput["fullPage"] === undefined
-          && normalizedInput["screenshotFormat"] === undefined
-          && normalizedInput["screenshotQuality"] === undefined
-        ) {
-          normalizedInput["preferLive"] = true;
-        }
-        if (normalizedInput["screenshotFormat"] === undefined) {
-          normalizedInput["screenshotFormat"] = controls.browserScreenshotFormat;
-        }
-        if (normalizedInput["screenshotQuality"] === undefined) {
-          normalizedInput["screenshotQuality"] = controls.browserScreenshotQuality;
-        }
-      }
-    }
-
-    if (normalizedName === "filesystem") {
-      // Defaults for the filesystem tool's own read/search limits, configurable via
-      // Settings -> Agent -> Datei-Limits (separate tiers for the standard agent and coding
-      // runs). Only injected when the model didn't specify its own value, so an explicit
-      // request always wins.
-      const fsAction = String(normalizedInput["action"] ?? "").trim().toLowerCase();
-      if (fsAction === "read") {
-        if (normalizedInput["limit"] === undefined) {
-          normalizedInput["limit"] = controls.filesystemReadDefaultLines;
-        }
-        if (normalizedInput["maxBytes"] === undefined) {
-          normalizedInput["maxBytes"] = controls.filesystemReadMaxBytes;
-        }
-        if (normalizedInput["maxLineChars"] === undefined) {
-          normalizedInput["maxLineChars"] = controls.filesystemReadMaxLineChars;
-        }
-      } else if (fsAction === "glob" && normalizedInput["maxResults"] === undefined) {
-        normalizedInput["maxResults"] = controls.filesystemGlobMaxResults;
-      } else if (fsAction === "grep" && normalizedInput["maxResults"] === undefined) {
-        normalizedInput["maxResults"] = controls.filesystemGrepMaxResults;
-      }
-    }
-
-    if (!(await this.executor.hasTool(normalizedName))) {
-      return { ok: false, error: `Unknown tool '${normalizedName}'` };
-    }
-
-    if (!isToolActive(normalizedName, this.getToolManifests(), new Set(controls.enabledOptionalTools))) {
-      return { ok: false, error: `Tool '${normalizedName}' is disabled. Enable it in Settings -> Tools.` };
-    }
-
-    if (normalizedName === "http" && normalizedInput["action"] === undefined && normalizedInput["url"] !== undefined) {
-      normalizedInput["action"] = "get";
-    }
-
-    if (normalizedName === "filesystem") {
-      const action = String(normalizedInput["action"] ?? "").toLowerCase();
-      const path = normalizedInput["path"];
-      if (!action) return { ok: false, error: "filesystem: 'action' parameter required. Valid actions: read, write, append, edit, edit_lines, delete, list, mkdir, exists, stat, move, copy" };
-      if (!path || String(path).trim().length === 0) {
-        return { ok: false, error: "filesystem: 'path' parameter is REQUIRED and must not be empty. Provide the file or directory path you want to operate on. Example: filesystem({action:'read', path:'data/file.txt'})" };
-      }
-      if (action === "write" || action === "append") {
-        // Resolve the body with the SAME rule the tool itself uses - field aliases included.
-        // These two checks used to disagree: the tool accepted nine alias names, the preflight
-        // demanded a literal string in `content`, so a write emitted as `file_text` (Anthropic's
-        // own text-editor convention) was rejected before the tool could ever have handled it.
-        // The model, told to "pass content as a string", re-sent the same call - which is how a
-        // writable file turned into ten identical failures and a killed run.
-        const resolvedContent = extractFileContent(normalizedInput, String(path));
-        if (resolvedContent === undefined) {
-          return {
-            ok: false,
-            error:
-              `filesystem:${action} needs the file body. Pass it as a plain string in 'content' ` +
-              `in this SAME call - not in a separate message, and not as a description of the file.`,
-          };
-        }
-        // An empty body is refused HERE rather than at the tool, so the self-repair pass gets a
-        // chance to re-issue the write with the full content. Its overwhelmingly common cause is
-        // a call cut off mid-content, which the JSON repair pass closes into `content: ""` - see
-        // EMPTY_CONTENT_ERROR. Writing it would silently produce a 0-byte file and report success.
-        if (resolvedContent === "" && !isIntentionalEmptyWrite(normalizedInput)) {
-          return { ok: false, error: EMPTY_CONTENT_ERROR };
-        }
-        // Normalise onto `content` so downstream (tool, hooks, logging) sees one canonical shape.
-        normalizedInput["content"] = resolvedContent;
-      }
-      if (action === "edit") {
-        if (typeof normalizedInput["oldString"] !== "string" || String(normalizedInput["oldString"]).trim().length === 0) {
-          return { ok: false, error: "filesystem:edit requires non-empty string field 'oldString' (the exact existing text to replace). Also provide 'newString'." };
-        }
-        if (typeof normalizedInput["newString"] !== "string") {
-          return { ok: false, error: "filesystem:edit requires string field 'newString' (use \"\" to delete the matched text)." };
-        }
-      }
-      if (action === "edit_lines") {
-        const startLine = Number(normalizedInput["startLine"]);
-        const endLine = Number(normalizedInput["endLine"]);
-        if (!Number.isInteger(startLine) || startLine < 1) {
-          return { ok: false, error: "filesystem:edit_lines requires integer field 'startLine' (1-based, inclusive)." };
-        }
-        if (!Number.isInteger(endLine) || endLine < startLine - 1) {
-          return { ok: false, error: "filesystem:edit_lines requires integer field 'endLine' >= startLine - 1 (startLine - 1 means insert with nothing removed)." };
-        }
-        const resolvedContent = extractFileContent(normalizedInput, String(path));
-        if (resolvedContent === undefined) {
-          return {
-            ok: false,
-            error: "filesystem:edit_lines needs the replacement text in 'content' (use \"\" to delete the line range).",
-          };
-        }
-        normalizedInput["content"] = resolvedContent;
-      }
-      if (action === "move" && String(normalizedInput["destination"] ?? "").trim().length === 0) {
-        return { ok: false, error: "filesystem:move requires field 'destination'" };
-      }
-      if (normalizedInput["basePath"] !== undefined && String(normalizedInput["basePath"]).trim().length === 0) {
-        return { ok: false, error: "filesystem: basePath must not be empty when provided" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "http") {
-      const action = String(normalizedInput["action"] ?? "").toLowerCase();
-      if (!action) return { ok: false, error: "http: action is required" };
-      const url = String(normalizedInput["url"] ?? "").trim();
-      const baseUrl = String(normalizedInput["baseUrl"] ?? "").trim();
-      const path = String(normalizedInput["path"] ?? "").trim();
-      if (!url && !(baseUrl && path)) {
-        return { ok: false, error: "http: provide 'url' or both 'baseUrl' and 'path'" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "shell") {
-      const command = normalizedInput["command"];
-      if (!command || String(command).trim().length === 0) {
-        return { ok: false, error: "shell: command is required" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "project") {
-      const action = String(normalizedInput["action"] ?? "").toLowerCase();
-      if (!action) return { ok: false, error: "project: action is required" };
-      if ((action === "get" || action === "update" || action === "delete") && !Number.isFinite(Number(normalizedInput["id"]))) {
-        return { ok: false, error: `project:${action} requires numeric field 'id'` };
-      }
-      if (action === "create" && String(normalizedInput["name"] ?? "").trim().length === 0) {
-        return { ok: false, error: "project:create requires field 'name'" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "task") {
-      const action = String(normalizedInput["action"] ?? "").toLowerCase();
-      const legacyTaskId = String(normalizedInput["id"] ?? "").trim().match(/^task_(\d+)$/i);
-      if (legacyTaskId?.[1]) {
-        normalizedInput["id"] = Number(legacyTaskId[1]);
-      }
-      if (!action) return { ok: false, error: "task: action is required" };
-      if (["get", "update", "start", "complete", "fail", "delete"].includes(action)) {
-        if (!Number.isFinite(Number(normalizedInput["id"]))) {
-          return { ok: false, error: `task:${action} requires numeric field 'id'` };
-        }
-      }
-      if (action === "create" && String(normalizedInput["title"] ?? "").trim().length === 0) {
-        return { ok: false, error: "task:create requires field 'title'" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "skill_manage") {
-      const rawAction = String(normalizedInput["action"] ?? "").toLowerCase();
-      const actionAliases: Record<string, string> = {
-        edit_skill: "rename",
-      };
-      const action = actionAliases[rawAction] ?? rawAction;
-      normalizedInput["action"] = action;
-      if (normalizedInput["skillName"] !== undefined && normalizedInput["name"] === undefined) {
-        normalizedInput["name"] = normalizedInput["skillName"];
-      }
-      if (normalizedInput["path"] !== undefined && normalizedInput["name"] === undefined) {
-        const pathValue = String(normalizedInput["path"] ?? "").replaceAll("\\", "/");
-        const pathMatch = pathValue.match(/(?:^|\/)skills\/([^/]+)\.md$/i);
-        if (pathMatch?.[1]) {
-          normalizedInput["name"] = pathMatch[1];
-        }
-      }
-      if (normalizedInput["oldSkillName"] !== undefined && normalizedInput["old_name"] === undefined) {
-        normalizedInput["old_name"] = normalizedInput["oldSkillName"];
-      }
-      if (normalizedInput["newSkillName"] !== undefined && normalizedInput["new_name"] === undefined) {
-        normalizedInput["new_name"] = normalizedInput["newSkillName"];
-      }
-      if (!action) return { ok: false, error: "skill_manage: action is required" };
-      if (["view", "create", "patch", "edit", "delete", "write_file", "remove_file"].includes(action)) {
-        if (String(normalizedInput["name"] ?? "").trim().length === 0) {
-          return { ok: false, error: `skill_manage:${action} requires field 'name'` };
-        }
-      }
-      if (action === "rename") {
-        if (String(normalizedInput["oldSkillName"] ?? normalizedInput["old_name"] ?? normalizedInput["name"] ?? "").trim().length === 0) {
-          return { ok: false, error: "skill_manage:rename requires field 'oldSkillName'" };
-        }
-        if (String(normalizedInput["newSkillName"] ?? normalizedInput["new_name"] ?? "").trim().length === 0) {
-          return { ok: false, error: "skill_manage:rename requires field 'newSkillName'" };
-        }
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "memory") {
-      const rawAction = String(normalizedInput["action"] ?? "").toLowerCase();
-      const actionAliases: Record<string, string> = {
-        add_memory: "add",
-        query_memories: "query",
-        list_memories: "list",
-      };
-      const action = actionAliases[rawAction] ?? rawAction;
-      normalizedInput["action"] = action;
-      if (!action) return { ok: false, error: "memory: action is required" };
-      if (!["query", "add", "replace", "remove", "list", "batch", "pending_list", "approve"].includes(action)) {
-        return { ok: false, error: `memory: unknown action '${action}'` };
-      }
-      if (action === "query" && String(normalizedInput["query"] ?? "").trim().length === 0) {
-        return { ok: false, error: "memory:query requires field 'query'" };
-      }
-      if (action === "add" && String(normalizedInput["content"] ?? "").trim().length === 0) {
-        return { ok: false, error: "memory:add requires field 'content'" };
-      }
-      if (["replace", "remove"].includes(action) && String(normalizedInput["oldText"] ?? "").trim().length === 0) {
-        return { ok: false, error: `memory:${action} requires field 'oldText'` };
-      }
-      if (action === "replace" && String(normalizedInput["content"] ?? "").trim().length === 0) {
-        return { ok: false, error: "memory:replace requires field 'content'" };
-      }
-      if (action === "batch") {
-        if (!Array.isArray(normalizedInput["operations"]) || (normalizedInput["operations"] as unknown[]).length === 0) {
-          return { ok: false, error: "memory:batch requires non-empty field 'operations'" };
-        }
-      }
-      if (action === "approve" && String(normalizedInput["pendingId"] ?? "").trim().length === 0) {
-        return { ok: false, error: "memory:approve requires field 'pendingId'" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "workflow") {
-      const rawAction = String(normalizedInput["action"] ?? "").toLowerCase();
-      const actionAliases: Record<string, string> = {
-        create_graph: "create",
-      };
-      const action = actionAliases[rawAction] ?? rawAction;
-      normalizedInput["action"] = action;
-      if (!action) return { ok: false, error: "workflow: action is required" };
-      if (!["list", "get", "create", "update", "run", "resume", "delete"].includes(action)) {
-        return { ok: false, error: `workflow: unknown action '${action}'` };
-      }
-      if (["get", "update", "run", "resume", "delete"].includes(action)) {
-        if (String(normalizedInput["id"] ?? "").trim().length === 0) {
-          return { ok: false, error: `workflow:${action} requires field 'id'` };
-        }
-      }
-      if (action === "create" && String(normalizedInput["name"] ?? "").trim().length === 0) {
-        return { ok: false, error: "workflow:create requires field 'name'" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "plan") {
-      const action = String(normalizedInput["action"] ?? "create").toLowerCase() === "refine" ? "refine" : "create";
-      normalizedInput["action"] = action;
-      if (action === "create" && String(normalizedInput["goal"] ?? "").trim().length === 0) {
-        return { ok: false, error: "plan:create requires field 'goal'" };
-      }
-      if (action === "refine") {
-        if (!normalizedInput["plan"] || typeof normalizedInput["plan"] !== "object") {
-          return { ok: false, error: "plan:refine requires field 'plan' (the existing plan object returned by plan:create)" };
-        }
-        if (String(normalizedInput["feedback"] ?? "").trim().length === 0) {
-          return { ok: false, error: "plan:refine requires field 'feedback'" };
-        }
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "history") {
-      const action = String(normalizedInput["action"] ?? "").toLowerCase();
-      if (!action) return { ok: false, error: "history: action is required" };
-      if (!["search", "list_conversations", "get_messages", "get_conversation"].includes(action)) {
-        return { ok: false, error: `history: unknown action '${action}'` };
-      }
-      if (["get_messages", "get_conversation"].includes(action) && !Number.isFinite(Number(normalizedInput["conversationId"]))) {
-        return { ok: false, error: `history:${action} requires numeric field 'conversationId'` };
-      }
-      if (action === "search" && String(normalizedInput["query"] ?? "").trim().length === 0) {
-        return { ok: false, error: "history:search requires field 'query'" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    if (normalizedName === "gateway") {
-      const action = String(normalizedInput["action"] ?? "").toLowerCase();
-      if (!action) return { ok: false, error: "gateway: action is required" };
-      if (!["list_configs", "send"].includes(action)) {
-        return { ok: false, error: `gateway: unknown action '${action}'` };
-      }
-      if (action === "send" && String(normalizedInput["message"] ?? "").trim().length === 0) {
-        return { ok: false, error: "gateway:send requires field 'message'" };
-      }
-      return { ok: true, input: normalizedInput };
-    }
-
-    return { ok: true, input: normalizedInput };
-  }
-
-  private parseHermesArgs(rawArgs: string): Record<string, unknown> | undefined {
-    const source = rawArgs.trim();
-    if (!source) return {};
-
-    const out: Record<string, unknown> = {};
-    let i = 0;
-
-    const decodeTokenQuotes = (value: string): string =>
-      value.replaceAll('<|"|>', '"').replaceAll("<|'|>", "'");
-
-    const skipWs = () => {
-      while (i < source.length && /\s/.test(source[i] ?? "")) i++;
-    };
-
-    const peekChar = (): string | undefined => source[i];
-
-    const readKey = (): string | undefined => {
-      skipWs();
-      const start = i;
-      // Support both quoted and unquoted keys
-      if ((source[i] ?? "") === '"') {
-        i++; // skip opening quote
-        while (i < source.length && source[i] !== '"') {
-          if (source[i] === "\\" && i + 1 < source.length) i++; // skip escape
-          i++;
-        }
-        if (source[i] === '"') i++; // skip closing quote
-        return source.slice(start + 1, i - 1);
-      }
-
-      // Unquoted key: alphanumeric, underscore, hyphen
-      while (i < source.length && /[A-Za-z0-9_\-]/.test(source[i] ?? "")) i++;
-      const key = source.slice(start, i).trim();
-      return key.length > 0 ? key : undefined;
-    };
-
-    const readDelimitedValue = (delimiter: string): string | undefined => {
-      if (!source.startsWith(delimiter, i)) return undefined;
-      i += delimiter.length;
-
-      let searchFrom = i;
-      while (searchFrom < source.length) {
-        const end = source.indexOf(delimiter, searchFrom);
-        if (end < 0) return undefined;
-
-        const remainder = source.slice(end + delimiter.length).trimStart();
-        if (remainder.length === 0 || remainder.startsWith(",") || remainder.startsWith("}")) {
-          const value = source.slice(i, end);
-          i = end + delimiter.length;
-          return decodeTokenQuotes(value);
-        }
-
-        searchFrom = end + delimiter.length;
-      }
-
-      return undefined;
-    };
-
-    const readValue = (): unknown => {
-      skipWs();
-      const ch = peekChar();
-
-      // Try Hermes-encoded quotes first
-      const hermesQuoted = readDelimitedValue('<|"|>');
-      if (hermesQuoted !== undefined) return hermesQuoted;
-
-      const singleHermesQuoted = readDelimitedValue("<|'|>");
-      if (singleHermesQuoted !== undefined) return singleHermesQuoted;
-
-      // An unescaped quote only really ends the value if what follows looks like the call
-      // actually continuing (a separator or closer) - otherwise it's almost certainly a raw,
-      // unescaped quote INSIDE the value itself. This matters enormously for a `content` field
-      // holding HTML/JSX: `<meta charset="UTF-8">` is packed with literal `"..."` attribute
-      // values the model never escapes as `\"` (it's writing markup, not authoring a JSON
-      // string by hand). Stopping at the very first one truncated `content` after a few dozen
-      // characters and left everything past it - dozens of subsequent HTML attributes - to be
-      // misread as more top-level `key: value` pairs, silently destroying the call (including
-      // the `action`/`path` keys that came before `content` in the object). Mirrors the same
-      // lookahead `readDelimitedValue` above already uses for Hermes-token-quoted values.
-      const looksLikeValueEnd = (afterQuote: number): boolean => {
-        const remainder = source.slice(afterQuote).trimStart();
-        return (
-          remainder.length === 0 ||
-          remainder.startsWith(",") ||
-          remainder.startsWith("}") ||
-          remainder.startsWith(")") ||
-          remainder.startsWith("]")
-        );
-      };
-
-      // Try regular double quotes
-      if (ch === '"') {
-        i++;
-        let value = "";
-        while (i < source.length) {
-          const c = source[i] ?? "";
-          if (c === '"') {
-            if (!looksLikeValueEnd(i + 1)) {
-              // A raw quote inside the value (e.g. an HTML attribute) - keep it literally.
-              value += c;
-              i++;
-              continue;
-            }
-            i++;
-            break;
-          }
-          if (c === "\\" && i + 1 < source.length) {
-            // Translate JSON-style escapes to their real character - \", \', \\ keep the
-            // literal next char (correct as-is), but \n \t \r were being handled the same
-            // way, i.e. the backslash was just dropped and the bare letter "n"/"t"/"r" kept
-            // literally instead of becoming an actual newline/tab/CR. That silently mangled
-            // any multi-line content that fell through every other JSON.parse-based repair
-            // attempt and only got salvaged by this last-resort hand-rolled parser.
-            const next = source[i + 1] ?? "";
-            value += next === "n" ? "\n" : next === "t" ? "\t" : next === "r" ? "\r" : next;
-            i += 2;
-            continue;
-          }
-          value += c;
-          i++;
-        }
-        return decodeTokenQuotes(value);
-      }
-
-      // Try single quotes
-      if (ch === "'") {
-        i++;
-        let value = "";
-        while (i < source.length) {
-          const c = source[i] ?? "";
-          if (c === "'") {
-            if (!looksLikeValueEnd(i + 1)) {
-              value += c;
-              i++;
-              continue;
-            }
-            i++;
-            break;
-          }
-          if (c === "\\" && i + 1 < source.length) {
-            // Translate JSON-style escapes to their real character - \", \', \\ keep the
-            // literal next char (correct as-is), but \n \t \r were being handled the same
-            // way, i.e. the backslash was just dropped and the bare letter "n"/"t"/"r" kept
-            // literally instead of becoming an actual newline/tab/CR. That silently mangled
-            // any multi-line content that fell through every other JSON.parse-based repair
-            // attempt and only got salvaged by this last-resort hand-rolled parser.
-            const next = source[i + 1] ?? "";
-            value += next === "n" ? "\n" : next === "t" ? "\t" : next === "r" ? "\r" : next;
-            i += 2;
-            continue;
-          }
-          value += c;
-          i++;
-        }
-        return decodeTokenQuotes(value);
-      }
-
-      // Try boolean/null/number literals
-      if (source.startsWith("true", i)) {
-        i += 4;
-        return true;
-      }
-      if (source.startsWith("false", i)) {
-        i += 5;
-        return false;
-      }
-      if (source.startsWith("null", i)) {
-        i += 4;
-        return null;
-      }
-
-      // Read unquoted value (number or bare string)
-      const start = i;
-      while (i < source.length && !/[,}]/.test(source[i] ?? "")) i++;
-      const raw = source.slice(start, i).trim();
-
-      if (raw.length === 0) return undefined;
-
-      const asNum = Number(raw);
-      if (!Number.isNaN(asNum) && /^-?\d+(\.\d+)?$/.test(raw)) return asNum;
-
-      return decodeTokenQuotes(raw);
-    };
-
-    // Main parsing loop
-    while (i < source.length) {
-      skipWs();
-      if (i >= source.length || peekChar() === "}") break;
-
-      const key = readKey();
-      if (!key) break;
-
-      skipWs();
-      const sep = peekChar();
-      if (sep !== ":" && sep !== "=") break; // Allow both : and = as separators
-      i++; // skip separator
-
-      const value = readValue();
-      out[key] = value;
-
-      skipWs();
-      if (peekChar() === ",") {
-        i++;
-      }
-    }
-
-    return Object.keys(out).length > 0 ? out : undefined;
-  }
-
-  /** Check if braces/brackets/parens are balanced (not inside a string) in text.
-   *  Used to decide if a newline in Hermes payload is truly a terminator or just prose.
-   */
-  private isBracketBalanced(text: string): boolean {
-    let depth = 0;
-    let inString = false;
-
-    for (let i = 0; i < text.length; i++) {
-      const char = text[i];
-      const prevChar = i > 0 ? text[i - 1] : "";
-
-      if (char === '"' && prevChar !== "\\") {
-        inString = !inString;
-      }
-
-      if (!inString) {
-        if (char === "{" || char === "[" || char === "(") depth++;
-        if (char === "}" || char === "]" || char === ")") depth--;
-      }
-    }
-
-    return depth === 0;
-  }
-
-  private extractHermesCall(response: string): { toolName: string; args: string } | undefined {
-    // Support multiple Hermes/ChatML markers: <|tool_call>call:, <|tool_call>, or variations
-    const markers = ["<|tool_call>call:", "<|tool_call>", "<|im_function>"];
-    let start = -1;
-    let marker = "";
-
-    for (const m of markers) {
-      const idx = response.indexOf(m);
-      if (idx >= 0 && (start < 0 || idx < start)) {
-        start = idx;
-        marker = m;
-      }
-    }
-
-    if (start < 0) return undefined;
-
-    const afterStart = response.slice(start + marker.length);
-
-    // Find explicit end markers first
-    const explicitEnds = ["<|tool_call|>", "<|/tool_call|>", "<tool_call/>"];
-    let end = -1;
-    for (const m of explicitEnds) {
-      const idx = afterStart.indexOf(m);
-      if (idx >= 0 && (end < 0 || idx < end)) end = idx;
-    }
-
-    // If no explicit marker, use newline only if brackets are balanced
-    // (else a `\n` inside a JSON string cuts the payload early)
-    if (end < 0) {
-      const newlineIdx = afterStart.indexOf("\n");
-      if (newlineIdx >= 0) {
-        const upToNewline = afterStart.slice(0, newlineIdx);
-        if (this.isBracketBalanced(upToNewline)) {
-          end = newlineIdx;
-        } else {
-          // Brackets unbalanced at first \n, keep going
-          end = afterStart.length;
-        }
-      } else {
-        end = afterStart.length;
-      }
-    }
-
-    const callBody = afterStart.slice(0, end).trim();
-
-    // Match: toolName({"json": "value"}) or toolName{...}
-    const parenMatch = callBody.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*\(([\s\S]*?)\)\s*$/);
-    if (parenMatch?.[1]) {
-      const toolName = parenMatch[1].trim();
-      const rawArgs = (parenMatch[2] ?? "").trim();
-      const args = rawArgs.startsWith("{") && rawArgs.endsWith("}")
-        ? rawArgs.slice(1, -1)
-        : rawArgs;
-      return { toolName, args };
-    }
-
-    // Match: toolName{"json": "value"}
-    const braceMatch = callBody.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*(\{[\s\S]*\})\s*$/);
-    if (braceMatch?.[1]) {
-      const toolName = braceMatch[1].trim();
-      const rawJson = braceMatch[2] ?? "{}";
-      const args = rawJson.startsWith("{") && rawJson.endsWith("}")
-        ? rawJson.slice(1, -1)
-        : rawJson;
-      return { toolName, args };
-    }
-
-    // Fallback: extract the tool name (leading identifier before "(" or "{") and everything
-    // from the first "{" onward as args. Works even when the brackets NEVER close - a
-    // truncated tool call (token limit) still yields the partial args, which the downstream
-    // repair (closeUnbalancedBrackets/parseLooseObject) can then salvage. Without this a
-    // cut-off call was silently dropped.
-    const firstBrace = callBody.indexOf("{");
-    if (firstBrace < 0) return undefined;
-
-    const nameMatch = callBody.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*[({]/);
-    const toolName = (nameMatch?.[1] ?? callBody.slice(0, firstBrace).trim()).trim();
-    if (!toolName || !/^[A-Za-z_][A-Za-z0-9_\-]*$/.test(toolName)) return undefined;
-
-    const lastBrace = callBody.lastIndexOf("}");
-    const args = lastBrace > firstBrace
-      ? callBody.slice(firstBrace + 1, lastBrace)
-      : callBody.slice(firstBrace + 1); // unclosed -> take the rest of the string
-    return { toolName, args };
-  }
-
-  /** Models frequently wrap the real arguments in a single {"json": {...}} or {"args": {...}}
-   *  envelope. jsonrepair happily returns that wrapper as a valid object, so unwrap it here -
-   *  a one-key object whose only key is "json"/"args" and whose value is an object is always
-   *  the envelope mistake, never a genuine argument set. */
-  private unwrapArgsWrapper(obj: Record<string, unknown>): Record<string, unknown> {
-    const keys = Object.keys(obj);
-    if (keys.length === 1 && (keys[0] === "json" || keys[0] === "args")) {
-      const inner = obj[keys[0]];
-      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
-        return inner as Record<string, unknown>;
-      }
-    }
-    return obj;
-  }
-
-  /**
-   * Parses tool-call arguments and marks the result when the RAW string is structurally
-   * truncated (see isTruncatedJsonTail). The marker (`__argsTruncated`) is consumed by the
-   * run loop's write guard, which refuses to persist a call whose arguments were cut off
-   * mid-JSON - even when the provider's finish_reason fails to report the cut. The raw
-   * string is scanned, not the repaired one: a repair that closed a dangling string is
-   * exactly the case the marker must catch.
-   */
-  private parseLooseObject(text: string): Record<string, unknown> | undefined {
-    const parsed = this.parseLooseObjectRaw(text);
-    if (parsed && isTruncatedJsonTail(text)) {
-      parsed["__argsTruncated"] = true;
-    }
-    return parsed;
-  }
-
-  private parseLooseObjectRaw(text: string): Record<string, unknown> | undefined {
-    const normalized = this.normalizeToolCallText(text);
-    if (!normalized || normalized.trim().length === 0) return {};
-
-    // Local models frequently emit raw newlines/tabs inside string values (e.g. a
-    // write_file `content` with real line breaks instead of `\n`). Standard JSON.parse
-    // rejects unescaped control characters inside a string literal, so escape them
-    // before any parse attempt - otherwise a perfectly complete, well-formed-looking
-    // payload still fails to parse and the whole tool call is silently dropped.
-    const escaped = this.escapeControlCharsInStrings(normalized);
-    const candidate = escaped.startsWith("{") ? escaped : `{${escaped}}`;
-
-    // First attempt: Try parsing as-is (might already be valid JSON)
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return this.unwrapArgsWrapper(parsed as Record<string, unknown>);
-      }
-    } catch {
-      // Will try fixes below
-    }
-
-    // Primary repair: the jsonrepair library is purpose-built for broken/partial
-    // JSON from LLMs — missing brackets, wrong terminators, unescaped control chars,
-    // single quotes, unquoted keys, truncation. It handles the bulk of malformed
-    // tool calls; the hand-rolled fixes below remain as a backup for anything it
-    // can't salvage. Runs on the pre-control-char-escaped text so it never has to
-    // guess about raw newlines inside string values.
-    try {
-      const parsed = JSON.parse(jsonrepair(candidate));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        this.logger.debug("[PARSER] Repaired tool call JSON via jsonrepair");
-        return this.unwrapArgsWrapper(parsed as Record<string, unknown>);
-      }
-    } catch {
-      // jsonrepair couldn't salvage it — fall through to the hand-rolled fixes.
-    }
-
-    // Recover `func({...}, "key": val)` where args after the object are loose pairs
-    // (jsonrepair turns that into an array, which we reject). Merge them into the
-    // object, then parse (jsonrepair handles any remaining minor breakage).
-    const mergedPairs = this.mergeTrailingPairsIntoObject(candidate);
-    if (mergedPairs) {
-      for (const attempt of [mergedPairs, () => jsonrepair(mergedPairs)]) {
-        try {
-          const text = typeof attempt === "function" ? attempt() : attempt;
-          const parsed = JSON.parse(text);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            this.logger.debug("[PARSER] Merged loose trailing pairs into tool call object");
-            return parsed as Record<string, unknown>;
-          }
-        } catch {
-          // Try the next form / fall through.
-        }
-      }
-    }
-
-    // Local models routinely truncate the JSON one character early - almost always the
-    // final `}` right before the [TOOL:...] call's own closing `)]`, e.g.
-    // {"command": "..."} emitted as {"command": "...". Close off exactly the brackets that
-    // were actually left open before falling through to the looser fixes below - if that
-    // still doesn't produce valid JSON (or the string itself was left unterminated, where
-    // there's no safe way to guess where it was meant to end), this is a no-op.
-    const repaired = this.closeUnbalancedBrackets(candidate);
-    if (repaired !== candidate) {
-      try {
-        const parsed = JSON.parse(repaired);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Will try fixes below
-      }
-    }
-
-    // Salvage a botched closing sequence. Local models (e.g. gemma) sometimes end
-    // a write call with the wrong terminators — "]]" or ")]" instead of "})]" — so
-    // the JSON object's own "}" is missing and a stray "]"/")" trails the last
-    // string value. A JSON object can never legally end in "]" or ")", so trailing
-    // ones (outside any string) are spurious: strip them, then let
-    // closeUnbalancedBrackets add the real "}". This rescues large HTML/JS writes
-    // whose content was otherwise complete and correctly quoted.
-    const tailStripped = candidate.replace(/[\s\])]+$/, "");
-    if (tailStripped !== candidate && tailStripped.length > 1) {
-      const reclosed = this.closeUnbalancedBrackets(tailStripped);
-      try {
-        const parsed = JSON.parse(reclosed);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          this.logger.debug("[PARSER] Salvaged tool call by stripping spurious trailing brackets");
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Fall through to the looser fixes below.
-      }
-    }
-
-    // Second attempt: Fix common issues
-    // 1. Convert unquoted keys to quoted keys: key: value => "key": value
-    // 2. Handle Hermes quote marks
-    // 3. Support = as separator in addition to :
-    let fixed = candidate;
-
-    // Fix unquoted keys at the start of objects/after commas
-    fixed = fixed.replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_\-]*)\s*([:=])/g, '$1"$2"$3');
-
-    // Handle {"json": {...}} / {"args": {...}} wrapper case - unwrap to the inner object.
-    // Anchored to the full string so the match consumes the wrapper's own braces exactly
-    // once (an unanchored replace here would swallow the outer closing brace too and leave
-    // a dangling duplicate, producing invalid JSON like `{{"action":"create"}}`).
-    const jsonWrap = fixed.match(/^\{\s*"json":\s*([^]*)\}\s*$/);
-    if (jsonWrap?.[1] !== undefined) {
-      fixed = jsonWrap[1].trim();
-    }
-    const argsWrap = fixed.match(/^\{\s*"args":\s*([^]*)\}\s*$/);
-    if (argsWrap?.[1] !== undefined) {
-      fixed = argsWrap[1].trim();
-    }
-
-    try {
-      const parsed = JSON.parse(fixed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Will try manual parsing below
-    }
-
-    // Third attempt: Manual key-value parsing (most lenient)
-    // Falls back to Hermes args parser for last-resort parsing.
-    // parseHermesArgs expects a bare "key: value, ..." body - callers pass text both with
-    // and without the object's own wrapping braces (e.g. the [TOOL:name({...})] bracket
-    // format keeps them, the <|tool_call> Hermes format strips them before calling here),
-    // so strip them if still present or the manual parser can't read past the leading `{`.
-    const innerBody = normalized.startsWith("{") && normalized.endsWith("}")
-      ? normalized.slice(1, -1)
-      : normalized;
-    const manualResult = this.parseHermesArgs(innerBody);
-    if (manualResult) {
-      return manualResult;
-    }
-
-    // If no separators found, might be empty call like name()
-    if (!innerBody.includes("=") && !innerBody.includes(":")) {
-      return {};
-    }
-
-    return undefined;
-  }
-
-  /** Appends whatever closing braces/brackets a truncated JSON-ish string is missing, using
-   *  the same string-aware scanning as scanBracketPayload (so brackets embedded in string
-   *  values, like the parens in a shell command, are never miscounted). Returns the input
-   *  unchanged if it is already balanced or still inside an unterminated string literal -
-   *  guessing where an open string was meant to end would risk corrupting real content
-   *  instead of fixing a merely-truncated wrapper. */
-  private closeUnbalancedBrackets(text: string): string {
-    const openStack: string[] = [];
-    let inString = false;
-
-    for (let i = 0; i < text.length; i++) {
-      const char = text[i];
-      const prevChar = i > 0 ? text[i - 1] : "";
-
-      if (char === '"' && prevChar !== "\\") {
-        inString = !inString;
-        continue;
-      }
-      if (inString) continue;
-
-      if (char === "{" || char === "[") {
-        openStack.push(char);
-      } else if (char === "}" || char === "]") {
-        const expectedOpener = char === "}" ? "{" : "[";
-        if (openStack[openStack.length - 1] === expectedOpener) {
-          openStack.pop();
-        }
-      }
-    }
-
-    if (inString || openStack.length === 0) return text;
-
-    const closers = openStack
-      .reverse()
-      .map((opener) => (opener === "{" ? "}" : "]"))
-      .join("");
-    return text + closers;
-  }
-
-  /**
-   * Recover a tool call where the model passed the arguments as an object PLUS extra
-   * loose key/value pairs — `func({...}, "offset": 100)` instead of putting `offset`
-   * inside the object. The first object closes early and `, "offset": 100` trails it,
-   * so JSON.parse fails and jsonrepair turns it into an array. Merge the trailing
-   * pairs into the object (`{...}, "offset":100` → `{..., "offset":100}`). Returns
-   * undefined when there's nothing to merge (object closes cleanly), leaving valid
-   * input untouched.
-   */
-  private mergeTrailingPairsIntoObject(text: string): string | undefined {
-    const t = text.trim();
-    if (!t.startsWith("{")) return undefined;
-    let depth = 0;
-    let inString = false;
-    for (let i = 0; i < t.length; i++) {
-      const char = t[i];
-      const prevChar = i > 0 ? t[i - 1] : "";
-      if (char === '"' && prevChar !== "\\") {
-        inString = !inString;
-        continue;
-      }
-      if (inString) continue;
-      if (char === "{") depth++;
-      else if (char === "}") {
-        depth--;
-        if (depth === 0) {
-          const rest = t.slice(i + 1).trim();
-          // Something follows the closed object, separated by a comma → merge it in.
-          return rest.startsWith(",") ? `${t.slice(0, i)}${t.slice(i + 1)}}` : undefined;
-        }
-      }
-    }
-    return undefined;
+  private attemptSelfRepair(...args: Parameters<ToolInputResolver["attemptSelfRepair"]>): ReturnType<ToolInputResolver["attemptSelfRepair"]> {
+    return this.toolInputResolver.attemptSelfRepair(...args);
   }
 
   /** Serializes a tool result to JSON bounded to maxSize, without ever slicing the
@@ -3061,1038 +971,9 @@ export class Agent {
     return value;
   }
 
-  /** Scans from startPos to find a bracket-delimited payload by counting depth,
-   *  correctly handling nested JSON with `]` inside strings/arrays.
-   *  Returns the payload body (between [ and ]) and the index of the closing bracket,
-   *  or undefined if no closing ] is found (fallback: rest of string).
-   */
-  private scanBracketPayload(response: string, startPos: number): { body: string; endIndex: number } | undefined {
-    if (startPos >= response.length) return undefined;
-
-    let depth = 0;
-    let inString = false;
-
-    for (let i = startPos; i < response.length; i++) {
-      const char = response[i];
-      const prevChar = i > 0 ? response[i - 1] : "";
-
-      // Handle string escaping: "..." where \" inside doesn't flip the flag
-      if (char === '"' && prevChar !== "\\") {
-        inString = !inString;
-      }
-
-      if (!inString) {
-        if (char === "{" || char === "[" || char === "(") depth++;
-        if (char === "}" || char === "]" || char === ")") {
-          depth--;
-          // Found closing bracket at depth 0 - accept ] or ) as valid terminators
-          // ] for [TOOL:...] format, ) for call:...(...) format
-          if (depth < 0 || (depth === 0 && (char === "]" || char === ")"))) {
-            return {
-              body: response.slice(startPos, i).trim(),
-              endIndex: i
-            };
-          }
-        }
-      }
-    }
-
-    // Fallback: no depth-0 terminator was found, which means the payload is unterminated -
-    // almost always because the model's output was truncated mid-call (token limit) before
-    // it could emit the closing `})]`. In that case the entire remainder of the response
-    // belongs to this one call, so return all of it and let the downstream repair logic
-    // (closeUnbalancedBrackets / parseLooseObject) attempt a salvage. The previous version
-    // cut the body at the first newline, which corrupted every multi-line payload (e.g. a
-    // write_file `content` with real line breaks) by discarding everything after line one.
-    return {
-      body: response.slice(startPos).trim(),
-      endIndex: response.length - 1
-    };
-  }
-
-  private extractToolCall(response: string): { toolName: string; input: Record<string, unknown> } | undefined {
-    // Try new format first: <|tool_call>call:name({...})<tool_call|>
-    // Extract by finding the opening <|tool_call>call: and looking for matching closing markers
-    const newFormatStart = response.indexOf("<|tool_call>call:");
-    if (newFormatStart >= 0) {
-      const afterPrefix = response.slice(newFormatStart + "<|tool_call>call:".length);
-      const toolNameMatch = afterPrefix.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*\(/);
-      if (toolNameMatch?.[1]) {
-        const toolName = toolNameMatch[1];
-        const openParenPos = afterPrefix.indexOf("(");
-        const closingMarker = ")<tool_call|>";
-        const closingPos = afterPrefix.indexOf(closingMarker);
-
-        if (openParenPos >= 0 && closingPos > openParenPos) {
-          const jsonStr = afterPrefix.slice(openParenPos + 1, closingPos);
-          const args = this.parseLooseObject(jsonStr);
-          if (args) {
-            return this.resolveToolNameAndInput(toolName, args);
-          }
-        }
-      }
-    }
-
-    const markerIndex = response.indexOf("[TOOL:");
-    const scanResult = markerIndex >= 0 ? this.scanBracketPayload(response, markerIndex + "[TOOL:".length) : undefined;
-    const bracketBody = scanResult?.body;
-
-    if (bracketBody) {
-      const body = bracketBody;
-
-      // Parse tool name and arguments using string-based extraction (handles large payloads)
-      const toolNameMatch = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*(.*)$/);
-      if (toolNameMatch?.[1]) {
-        const toolName = toolNameMatch[1];
-        const argsPart = toolNameMatch[2]?.trim() ?? "";
-
-        // Variant A: name({...}) or name({...}) with whitespace
-        if (argsPart.startsWith("(") && argsPart.endsWith(")")) {
-          const jsonStr = argsPart.slice(1, -1);
-          const args = this.parseLooseObject(jsonStr);
-          if (args) {
-            return this.resolveToolNameAndInput(toolName, args);
-          }
-        }
-
-        // Variant B: name={...} or name = {...}
-        if (argsPart.includes("=")) {
-          const eqIdx = argsPart.indexOf("=");
-          const jsonStr = argsPart.slice(eqIdx + 1).trim();
-          if (jsonStr.startsWith("{") && jsonStr.endsWith("}")) {
-            const args = this.parseLooseObject(jsonStr);
-            if (args) {
-              return this.resolveToolNameAndInput(toolName, args);
-            }
-          }
-        }
-
-        // Variant C: name{...} (compact without parens)
-        if (argsPart.startsWith("{") && argsPart.endsWith("}")) {
-          const args = this.parseLooseObject(argsPart);
-          if (args) {
-            return this.resolveToolNameAndInput(toolName, args);
-          }
-        }
-      }
-
-      // Variant D: fallback for malformed payloads like [TOOL:gateway({"a":1}) extra]
-      const fallbackMatch = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*[:=\(\{](.*)$/);
-      if (fallbackMatch?.[1]) {
-        const toolName = fallbackMatch[1];
-        let tail = fallbackMatch[2] ?? "";
-        const firstBrace = tail.indexOf("{");
-        const lastBrace = tail.lastIndexOf("}");
-        if (firstBrace >= 0 && lastBrace > firstBrace) {
-          const args = this.parseLooseObject(tail.slice(firstBrace, lastBrace + 1));
-          if (args) {
-            return this.resolveToolNameAndInput(toolName, args);
-          }
-        }
-      }
-
-      return undefined;
-    }
-
-    const hermesCall = this.extractHermesCall(response);
-    if (hermesCall) {
-      const args = this.parseHermesArgs(hermesCall.args) ?? this.parseLooseObject(hermesCall.args);
-      if (args) {
-        return this.resolveToolNameAndInput(hermesCall.toolName, args);
-      }
-    }
-
-    return undefined;
-  }
-
-  /**
-   * Extracts all [TOOL:...] bracket calls from a response using scanBracketPayload,
-   * avoiding silent drops of payloads containing `]` (array values, strings with brackets).
-   * Returns found calls plus unparsed markers for guardrail reporting.
-   */
-  /**
-   * Check if a tool can safely be called with empty/default arguments.
-   * Stateless tools (shell, filesystem, etc) can use fallback with empty args.
-   * Stateful tools (browser, etc) require specific parameters and should fail.
-   */
-  private canUseFallbackEmptyArgs(toolName: string): boolean {
-    const statelessTools = new Set([
-      "shell", "http", "task", "project", "memory", "workflow",
-      "history", "git", "skill_manage", "plan"
-    ]);
-    return statelessTools.has(toolName.toLowerCase());
-  }
-
-  /**
-   * Adapt provider-native structured tool calls into the same shape extractAllToolCalls
-   * produces, so the whole downstream pipeline (dedup, execution graph, guardrails) is
-   * identical regardless of how the call was obtained. The native `arguments` field is a
-   * JSON string per the OpenAI spec, but we still route it through parseLooseObject so a
-   * lenient local backend that emits slightly-off JSON is repaired rather than dropped.
-   * The tool name is resolved through the same alias/skill mapping as the text path.
-   */
-  private nativeToolCallsToExtractResult(nativeCalls: ToolCall[]): {
-    calls: Array<{ toolName: string; input: Record<string, unknown> }>;
-    markerCount: number;
-    unparsed: string[];
-  } {
-    const calls: Array<{ toolName: string; input: Record<string, unknown> }> = [];
-    const unparsed: string[] = [];
-    for (const call of nativeCalls) {
-      const rawName = call.function?.name ?? "";
-      const rawArgs = call.function?.arguments ?? "";
-      const parsedArgs = this.parseLooseObject(rawArgs) ?? {};
-      if (!rawName) {
-        unparsed.push(`<native:${JSON.stringify(call)}>`);
-        continue;
-      }
-      // Native calls carry content in a structured, server-validated field - no tool-call
-      // syntax can have leaked into it, so mark it trusted for the scoped filesystem tool.
-      if (typeof parsedArgs["content"] === "string" || typeof parsedArgs["contents"] === "string") {
-        parsedArgs["__contentTrusted"] = true;
-      }
-      const resolved = this.resolveToolNameAndInput(rawName, parsedArgs);
-      calls.push(resolved);
-    }
-    return { calls, markerCount: nativeCalls.length, unparsed };
-  }
-
-  /**
-   * Parse the `key=value` pairs on a heredoc header line. Supports bare values
-   * (action=write), double- and single-quoted values (title="my file"). Values never
-   * span the newline because the header regex stops the run at the closing `]`.
-   */
-  private parseHeredocHeader(headerRest: string): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    const pairRe = /([A-Za-z_][A-Za-z0-9_\-]*)\s*=\s*("([^"]*)"|'([^']*)'|(\S+))/g;
-    let m: RegExpExecArray | null;
-    while ((m = pairRe.exec(headerRest)) !== null) {
-      const key = m[1];
-      if (!key) continue;
-      out[key] = m[3] ?? m[4] ?? m[5] ?? "";
-    }
-    return out;
-  }
-
-  /**
-   * Extract heredoc-style tool calls:
-   *
-   *   [TOOL:filesystem action=write path=index.html]
-   *   ...raw file content, no escaping needed...
-   *   [/TOOL]
-   *
-   * The header carries scalar args as `key=value`; everything between the header's
-   * newline and the closing `[/TOOL]` becomes the `content` field verbatim. The header
-   * char class forbids `(` `{` so a normal JSON call `[TOOL:name({...})]` is never
-   * mistaken for a heredoc. Returns the matched calls plus `remaining` (the input with
-   * every heredoc block removed) so the caller's other scanners don't double-process.
-   */
-  private extractHeredocCalls(response: string): {
-    calls: Array<{ toolName: string; input: Record<string, unknown> }>;
-    markerCount: number;
-    unparsed: string[];
-    remaining: string;
-  } {
-    const calls: Array<{ toolName: string; input: Record<string, unknown> }> = [];
-    const unparsed: string[] = [];
-    let markerCount = 0;
-    // Header: [TOOL:name <key=value pairs>] on its own line (no ( { in the header), then a
-    // newline. The body runs to the first boundary found by findHeredocBodyEnd - either a
-    // real [/TOOL] terminator or a leaked next call - and may itself contain `[/TOOL]`/`[TOOL:`
-    // text (a file documenting the tool syntax legitimately does), see the helper.
-    //
-    // This replaced a lazy regex that ran to the FIRST `[/TOOL]` anywhere below. Two failure
-    // modes that produced silently truncated files with success:true:
-    //   - a file whose content mentioned the terminator (e.g. docs about the block format)
-    //     was cut at that mention: everything after it was dropped;
-    //   - a body mentioning `[TOOL:` made the strict match fail at that position and the
-    //     tolerant pass below cut the body at the mention, dropping the rest of the file.
-    // The scanner below treats a marker inside the body as content unless it is a real
-    // terminator / next call.
-    const headerRe = /\[TOOL:([A-Za-z_][A-Za-z0-9_\-]*)([^\]\n(){}]*)\]\r?\n/g;
-    const matchedBlocks: string[] = [];
-    let consumedUntil = -1;
-    let m: RegExpExecArray | null;
-    while ((m = headerRe.exec(response)) !== null) {
-      // A header inside an already-consumed block's body (e.g. a `[TOOL:` mention in the
-      // file content) is not a real block of its own.
-      if (m.index < consumedUntil) continue;
-      const toolName = m[1];
-      const headerRest = m[2] ?? "";
-      // A header with no key=value pairs and an empty body is almost certainly not a real
-      // heredoc write — skip it so we don't fabricate an empty content call.
-      const headerArgs = this.parseHeredocHeader(headerRest);
-      if (!toolName) {
-        unparsed.push(m[0]);
-        matchedBlocks.push(m[0]);
-        continue;
-      }
-      const bodyStart = m.index + m[0].length;
-      const { end, terminator } = this.findHeredocBodyEnd(response, bodyStart);
-      if (!terminator) {
-        // No [/TOOL] terminator: either a leaked call that must not become content, or an
-        // unterminated block the tolerant pass below rescues. Leave it for that pass.
-        continue;
-      }
-      // The terminator's preceding line break belongs to the closing, not the file (the old
-      // regex's `\r?\n?` sat outside the captured body).
-      const body = response.slice(bodyStart, end).replace(/\r?\n$/, "");
-      markerCount++;
-      const block = response.slice(m.index, end + "[/TOOL]".length);
-      matchedBlocks.push(block);
-      consumedUntil = end + "[/TOOL]".length;
-      // __contentTrusted: the body was taken verbatim (never through a JSON string), so the
-      // scoped filesystem tool can skip its leak-stripping heuristics on this content.
-      const input: Record<string, unknown> = { ...headerArgs, content: body, __contentTrusted: true };
-      const parsed = this.resolveToolNameAndInput(toolName, input);
-      if (parsed) {
-        calls.push(parsed);
-      } else {
-        unparsed.push(block);
-      }
-    }
-    // Remove matched blocks from the text (indexOf/splice by exact substring keeps this
-    // safe even if two blocks are identical).
-    let remaining = response;
-    for (const block of matchedBlocks) {
-      const idx = remaining.indexOf(block);
-      if (idx >= 0) {
-        remaining = remaining.slice(0, idx) + remaining.slice(idx + block.length);
-      }
-    }
-
-    // Second, tolerant pass over whatever the strict one did not claim.
-    const hybrid = this.extractHybridHeredocCalls(remaining);
-    return {
-      calls: [...calls, ...hybrid.calls],
-      markerCount: markerCount + hybrid.markerCount,
-      unparsed,
-      remaining: hybrid.remaining,
-    };
-  }
-
-  /**
-   * Finds where a heredoc write block's body ends, treating `[/TOOL]`/`[TOOL:` that appear
-   * INSIDE the file content as content rather than as terminators. A file documenting the
-   * tool format legitimately contains both markers; cutting at the first one silently
-   * truncated the document at that sentence and the write reported success.
-   *
-   * Boundary rules, applied to markers after `from` in order:
-   *   - A `[/TOOL]` is the real terminator when it is the LAST `[/TOOL]` of the response, or
-   *     when it sits on its own line and is directly followed (after whitespace) by another
-   *     tool-call marker (`[TOOL:` / `[/TOOL]`) - i.e. the model closed this block and went
-   *     on to the next one. A `[/TOOL]` that is neither last nor followed by a marker is
-   *     content (a mention in the file body), not the terminator.
-   *   - A `[TOOL:` inside the body is a leaked NEXT CALL (a boundary) only when its closing
-   *     `]` is followed by a line break, the end of the response, or another marker - the
-   *     model started a new call there. A `[TOOL:` followed by prose on the same line ("…
-   *     [TOOL:filesystem] um zu schreiben") is a mention and stays in the file.
-   *
-   * Returns the absolute end index of the body and whether that end is a real `[/TOOL]`
-   * terminator (false = a leaked-call boundary or nothing was found).
-   */
-  private findHeredocBodyEnd(response: string, from: number): { end: number; terminator: boolean } {
-    // Collect every marker after `from`, sorted by position.
-    const markers: Array<{ idx: number; isClose: boolean }> = [];
-    const openRe = /\[TOOL:/g;
-    const closeRe = /\[\/TOOL\]/g;
-    openRe.lastIndex = from;
-    closeRe.lastIndex = from;
-    let mm: RegExpExecArray | null;
-    while ((mm = openRe.exec(response)) !== null) markers.push({ idx: mm.index, isClose: false });
-    while ((mm = closeRe.exec(response)) !== null) markers.push({ idx: mm.index, isClose: true });
-    markers.sort((a, b) => a.idx - b.idx);
-    if (markers.length === 0) return { end: -1, terminator: false };
-
-    let lastClose = -1;
-    for (const mk of markers) if (mk.isClose) lastClose = mk.idx;
-
-    for (const mk of markers) {
-      if (mk.isClose) {
-        if (mk.idx === lastClose) return { end: mk.idx, terminator: true };
-        if (!this.isOwnLineMarker(response, mk.idx)) continue;
-        if (this.nextNonWs(response, mk.idx + "[/TOOL]".length).startsWith("[")) {
-          return { end: mk.idx, terminator: true };
-        }
-        // Own-line but followed by prose and a real terminator exists later: a mention.
-        continue;
-      }
-      if (this.isNextCallBoundary(response, mk.idx)) {
-        return { end: mk.idx, terminator: false };
-      }
-    }
-    return { end: -1, terminator: false };
-  }
-
-  /** True when the marker at `idx` starts on its own line (only whitespace around it). */
-  private isOwnLineMarker(text: string, idx: number): boolean {
-    const before = idx === 0 ? "" : text[idx - 1]!;
-    if (before !== "\n" && before !== "\r") return false;
-    let i = idx + "[/TOOL]".length;
-    while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
-    return i >= text.length || text[i] === "\n" || text[i] === "\r";
-  }
-
-  /** Returns the next non-whitespace character after `from`, or "". */
-  private nextNonWs(text: string, from: number): string {
-    let i = from;
-    while (i < text.length && /[ \t\r\n]/.test(text[i]!)) i++;
-    return i >= text.length ? "" : text[i]!;
-  }
-
-  /**
-   * True when a `[TOOL:` marker at `idx` starts a real next call rather than being a mention
-   * inside the file body. A real call's closing `]` is followed by a line break, the end of
-   * the response, or another marker; a mention is followed by prose on the same line.
-   */
-  private isNextCallBoundary(text: string, idx: number): boolean {
-    const close = text.indexOf("]", idx);
-    if (close === -1) return false;
-    let i = close + 1;
-    while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
-    if (i >= text.length) return true; // end of response
-    if (text[i] === "\n" || text[i] === "\r") return true; // next line -> new call
-    if (text[i] === "[") return true; // another marker on the same line
-    return false; // prose on the same line -> mention, stays in the file
-  }
-
-  /**
-   * Rescues the hybrid form: a bracket-syntax HEADER followed by a raw heredoc BODY.
-   *
-   *   [TOOL:filesystem(action="write", path="index.html")]
-   *   <!DOCTYPE html>
-   *   ...10 KB of HTML, no [/TOOL] terminator...
-   *
-   * Models mix the two documented shapes under load, and this particular mixture was silently
-   * fatal. The strict heredoc matcher rejects it twice over - its header class forbids `(`
-   * (deliberately, so a JSON call is never mistaken for a heredoc) and it requires a closing
-   * `[/TOOL]`. The JSON scanner then took over, parsed `action="write", path="index.html"` into
-   * the broken keys `action=` and `path=`, and left the 10 KB body lying in the response as
-   * prose. The file was created empty while the whole document sat visible in the transcript.
-   *
-   * Acceptance is deliberately narrow, so a well-formed JSON call can never be swallowed:
-   * the header must parse into an actual `write`/`append` action WITH a path and WITHOUT a
-   * body, and there must be a non-empty body under it. A JSON header (`{"action":"write"}`)
-   * yields no `key=value` pairs at all and is therefore never eligible.
-   */
-  private extractHybridHeredocCalls(response: string): {
-    calls: Array<{ toolName: string; input: Record<string, unknown> }>;
-    markerCount: number;
-    remaining: string;
-  } {
-    const calls: Array<{ toolName: string; input: Record<string, unknown> }> = [];
-    let markerCount = 0;
-    let remaining = response;
-
-    // Header on its own line, followed by a newline. `(` is allowed here - that is the whole
-    // point - so the body-shape checks below carry the burden of not over-matching.
-    const headerRe = /\[TOOL:([A-Za-z_][A-Za-z0-9_\-]*)([^\]\n]*)\]\r?\n/g;
-    const consumed: string[] = [];
-    let m: RegExpExecArray | null;
-
-    while ((m = headerRe.exec(response)) !== null) {
-      const toolName = m[1];
-      if (!toolName) continue;
-
-      const headerArgs = this.parseHeredocHeader(this.unwrapHeaderParens(m[2] ?? ""));
-      const action = String(headerArgs["action"] ?? "").toLowerCase();
-      if (action !== "write" && action !== "append") continue;
-      if (!headerArgs["path"]) continue;
-      // A header that already carries the body is a normal call - not this failure mode.
-      if (extractFileContent(headerArgs) !== undefined) continue;
-
-      // Body runs to the first real boundary: an explicit [/TOOL] terminator, a leaked next
-      // call, or the end of the response. Same rules as the strict pass, so a body that
-      // mentions the tool syntax ([TOOL: / [/TOOL]) is not cut at the mention.
-      const bodyStart = m.index + m[0].length;
-      const { end, terminator } = this.findHeredocBodyEnd(response, bodyStart);
-      const ranToResponseEnd = end === -1;
-      const absEnd = ranToResponseEnd ? response.length : end;
-      const body = response.slice(bodyStart, absEnd).replace(/\r?\n$/, "");
-      if (body.trim().length === 0) continue;
-
-      markerCount++;
-      const input: Record<string, unknown> = {
-        ...headerArgs,
-        content: body,
-        // Taken verbatim, never through a JSON string - the leak-stripping heuristics would
-        // only risk damaging it.
-        __contentTrusted: true,
-      };
-      // Missing `[/TOOL]` is deliberately NOT treated as truncation on its own - that is
-      // exactly the case this rescue exists for (see the file header): a model that wrote a
-      // complete file and simply forgot the closing marker before starting its NEXT call.
-      // The "still stops the body at a leaked next call" test below is a complete document
-      // that must keep writing successfully.
-      //
-      // The one case worth flagging is different: the body ran all the way to the END of the
-      // response with NOTHING after it (no next call, no closing prose) AND it looks cut off
-      // mid-token (see looksTruncatedTail). That combination - nothing follows, AND the last
-      // thing on the page is an unterminated tag/attribute - cannot be a model that finished
-      // and just forgot punctuation; it is the fingerprint of hitting the output limit
-      // mid-write. Reuses `__argsTruncated` so the existing guard (which blocks persisting
-      // calls regardless of how they were parsed) also covers this path.
-      if (!terminator && ranToResponseEnd && this.looksTruncatedTail(body)) {
-        input["__argsTruncated"] = true;
-      }
-      const parsed = this.resolveToolNameAndInput(toolName, input);
-      if (parsed) {
-        calls.push(parsed);
-        consumed.push(response.slice(m.index, absEnd));
-      }
-    }
-
-    for (const block of consumed) {
-      const idx = remaining.indexOf(block);
-      if (idx >= 0) remaining = remaining.slice(0, idx) + remaining.slice(idx + block.length);
-    }
-
-    return { calls, markerCount, remaining };
-  }
-
-  /**
-   * True when the end of a heredoc body looks like generation stopped mid-token rather than
-   * at a natural boundary - the plain-text equivalent of isTruncatedJsonTail, for content that
-   * has no JSON structure to check. Deliberately narrow (markup-shaped signals only) so a
-   * complete file in any other format is never misclassified - see the two checks' comments.
-   */
-  private looksTruncatedTail(content: string): boolean {
-    const tail = content.slice(-2000);
-    const lastOpen = tail.lastIndexOf("<");
-    const lastClose = tail.lastIndexOf(">");
-    // A '<' with no matching '>' after it: the last thing written was the start of a tag
-    // ("<div id=\"app") that never got to close, e.g. "<span id='brainPass'" with nothing more.
-    if (lastOpen > lastClose) return true;
-    // An attribute value opened after the last '>' whose quote is never closed before the end,
-    // e.g. `style="color:green` with no closing quote anywhere after it.
-    const afterLastClose = tail.slice(lastClose + 1);
-    return /=\s*["'][^"'\n]*$/.test(afterLastClose);
-  }
-
-  /** Strips a wrapping `( ... )` from a header's argument list and drops separator commas, so
-   *  `(action="write", path="x")` parses with the same key=value reader as ` action=write path=x`. */
-  private unwrapHeaderParens(headerRest: string): string {
-    return headerRest.replace(/^\s*\(/, " ").replace(/\)\s*$/, " ").replace(/,/g, " ");
-  }
-
-  /**
-   * Detects the "showed the code instead of writing it" failure mode: the model emits a
-   * substantial markdown code fence (```html/js/... a file's worth of content) but never
-   * emits a `[TOOL:...]` marker at all, so nothing gets written — the fence just renders
-   * as inert text. This is distinct from the malformed/unparsed-marker guardrail above,
-   * which only fires when a `[TOOL:` marker IS present but broken; here there is no marker
-   * to begin with, so extractAllToolCalls silently returns zero calls with nothing to flag.
-   * Weaker/local models fall back to this plain-markdown habit under load even when the
-   * system prompt explicitly requires the heredoc block form (see large-file-writing skill).
-   */
-  private detectUnexecutedCodeFence(response: string): { language: string; lineCount: number } | null {
-    if (response.includes("[TOOL:")) return null; // handled by the marker-based guardrail instead
-
-    const fileLikeLangs = new Set([
-      "html", "htm", "xml", "css", "scss", "js", "jsx", "ts", "tsx", "json", "yaml", "yml",
-      "py", "python", "java", "c", "cpp", "cs", "php", "go", "rs", "rust", "sql", "sh", "bash", "ps1",
-    ]);
-    const fenceRe = /```([A-Za-z0-9_+-]*)\r?\n([\s\S]*?)```/g;
-    let best: { language: string; lineCount: number } | null = null;
-    let match: RegExpExecArray | null;
-    while ((match = fenceRe.exec(response)) !== null) {
-      const language = (match[1] || "").toLowerCase();
-      const body = match[2] ?? "";
-      const lineCount = body.split("\n").filter((l) => l.trim().length > 0).length;
-      // Require either a recognized file-ish language, or enough lines that it reads as a
-      // real file rather than a short illustrative snippet in a normal explanation.
-      if (lineCount >= 8 && (fileLikeLangs.has(language) || lineCount >= 20)) {
-        if (!best || lineCount > best.lineCount) best = { language: language || "text", lineCount };
-      }
-    }
-    return best;
-  }
-
-  /**
-   * Detects the "narrated a fake success" failure mode: the model writes prose CLAIMING a
-   * tool ran and the work is done/submitted, but emits no `[TOOL:...]` marker and no native
-   * tool_call, so nothing actually happened. Distinct from detectUnexecutedCodeFence (which
-   * needs a code fence) - this fires on pure prose, e.g. weak local models that fall back to
-   * the text protocol sometimes invent a plausible-sounding tool name (borrowed from the tool
-   * list in the system prompt, e.g. "the gateway tool") and narrate a completed action instead
-   * of emitting the marker. Only ever checked when toolResultsMap.size === 0 for this
-   * iteration, so it can never misfire on a genuine summary written after a real tool result.
-   */
-  private detectFalseCompletionClaim(response: string): boolean {
-    if (response.includes("[TOOL:")) return false; // a real marker is present, handled elsewhere
-
-    const patterns = [
-      // "the X tool was executed/ran/invoked" / "das X-Tool wurde ausgeführt"
-      /\b(tool)\b[\s\S]{0,60}\b(was|were|has been|have been)\s+(executed|run|called|invoked)\b/i,
-      /\btool[\s\S]{0,40}\bwurde\s+(erfolgreich\s+)?(ausgeführt|aufgerufen)\b/i,
-      // "submitted/delivered as the final solution" / "als finale Lösung übermittelt"
-      /\b(submitted|delivered)\b[\s\S]{0,40}\bas\s+(the\s+)?final\s+(solution|answer|result)\b/i,
-      /\b(übermittelt|eingereicht|abgegeben)\b[\s\S]{0,40}\bals\s+(die\s+)?(finale|endgültige)\s+(lösung|antwort)\b/i,
-      // "all files were submitted/written/created" / "alle Dateien wurden übermittelt/erstellt"
-      /\b(files?)\b[\s\S]{0,40}\b(were|was)\s+(submitted|written|created|saved)\b/i,
-      /\b(dateien?)\b[\s\S]{0,40}\b(wurden?|wurde)\s+(übermittelt|geschrieben|erstellt|gespeichert)\b/i,
-    ];
-    return patterns.some((re) => re.test(response));
-  }
-
-  /**
-   * Detects a PAST-tense "the file was created/written/saved" claim in the model's own text -
-   * e.g. "Der Taschenrechner wurde in /shared-workspace/calculator/index.html erstellt" after a
-   * turn whose only filesystem call was a `read`. Unlike detectFalseCompletionClaim, this does
-   * NOT require the absence of a [TOOL:] marker: the whole point is to catch a turn where a tool
-   * DID run, just not one that persists anything. See the caller (gated on
-   * `anyFileWrittenThisRun`) for why this only fires when no write has EVER succeeded this run -
-   * a later iteration honestly re-confirming an earlier successful write must not trip this.
-   *
-   * Requires a file-ish reference (the word "file"/"Datei" or a filename-looking token) near the
-   * creation verb, mirroring detectForwardIntentClaim's target check - otherwise "the plan was
-   * created" or similar non-file completions would misfire.
-   */
-  private detectFileCreationClaim(response: string): boolean {
-    const fileNoun = /\b(datei|dateien|file|files)\b/i;
-    // A leading "/" is optional (both "scripts/build.sh" and the shared-workspace convention
-    // "/shared-workspace/calculator/index.html" must match, see filesystem.ts's path convention).
-    const filenameLike = /(?:^|[\s"'`(])\/?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/-]*\.[A-Za-z0-9]{1,8}\b/;
-    if (!fileNoun.test(response) && !filenameLike.test(response)) return false;
-
-    // A gap between the auxiliary/verb and the participle - not just adjacency - because the
-    // real-world phrasing puts the path in between: "wurde in <path> erstellt".
-    const creationClaim = [
-      /\b(wurde|wurden)\b[\s\S]{0,60}\b(erstellt|angelegt|geschrieben|gespeichert)\b/i,
-      /\b(ist|sind)\b[\s\S]{0,30}\b(erstellt|angelegt|fertig|gespeichert)\b/i,
-      /\b(was|has been|have been)\b[\s\S]{0,30}\b(created|written|saved|generated)\b/i,
-      /\b(i|ich)\s+(created|wrote|saved|erstellte?|schrieb|speicherte)\b/i,
-    ];
-    return creationClaim.some((re) => re.test(response));
-  }
-
-  /**
-   * True when a response opens like a finished report to the user ("Here is...", "Das
-   * Ergebnis ist...", "Zusammenfassung", ...) rather than narration about work still to do.
-   * Shared by the "announced but didn't act" guards (detectForwardIntentClaim) and the
-   * tool_staging continuation nudge, so a genuinely complete final answer is never re-nagged
-   * just because some other, possibly non-essential, staged chunk was left unread.
-   */
-  private looksLikeFinalReport(response: string): boolean {
-    // Strip leading markdown decoration (headings, bold/italic markers, list bullets, quotes)
-    // before anchoring - a real report very often opens with "## News-Bericht ..." or
-    // "**Zusammenfassung**" rather than plain prose, and the opener check must still see past
-    // that to the actual first word.
-    const stripped = response.replace(/^[\s#*_>\-"'`]+/, "");
-    const reportOpeners =
-      /^\s*(here is|here's|hier ist|hier sind|das ergebnis|das ist|das hier ist|ergebnis|fertig|abgeschlossen|zusammenfassung|übersicht|uebersicht|news-?bericht|bericht|done|the result|the final|ich habe)\b/i;
-    return reportOpeners.test(stripped);
-  }
-
-  /**
-   * Detects the "announced future work, then stopped" failure mode: the model writes prose
-   * COMMITTING to an action ("I will now create X", "I'll edit Y", "als Nächstes schreibe ich
-   * Z") but emits no [TOOL:...] marker and no native tool_call, so the promise simply becomes
-   * the final answer. Distinct from detectFalseCompletionClaim (which matches PAST-tense fake
-   * success) - this one matches FUTURE/INTENT wording. A model that says "I will do X" and
-   * then emits the marker is fine (the marker is the execution); this only fires when the
-   * intention stands alone with nothing after it.
-   *
-   * Deliberately narrow so it never nags a legitimate final summary: it requires an intent
-   * verb PLUS a concrete target (file/code/command/step/tool), and skips responses that are
-   * mostly a final report to the user ("Here is what I changed", "Das Ergebnis ist...").
-   * Only ever checked when toolResultsMap.size === 0 for this iteration.
-   */
+  /** Kept on the instance for tests; the logic lives in response/claim-detection.ts. */
   private detectForwardIntentClaim(response: string): boolean {
-    if (response.includes("[TOOL:")) return false; // a real marker is present, handled elsewhere
-
-    // A response that is a pure report/summary is the legitimate end of a run - do not nag it.
-    if (this.looksLikeFinalReport(response)) return false;
-
-    // A long, structured answer (lists, headings, tips) is an informational reply, not a
-    // dangling "I'll do X now" promise. Scanning it whole made unrelated words ("Website",
-    // "Test", "ich ... zeigen") satisfy target+intent and nag a correct answer into an apology.
-    if (response.length > 1200) return false;
-
-    // A promise to act is the END of a turn. Only inspect the tail so wording earlier in the
-    // text can't combine with a target word far away from it.
-    const fullResponse = response;
-    response = response.slice(-400);
-
-    // A closing offer/question ("Soll ich ...?", "Ich kann dir gerne ... zeigen.") is a
-    // conversational hand-back to the user, not an announced action.
-    const lastSentences = fullResponse.trim().split(/(?<=[.!?])\s+/).slice(-2).join(" ");
-    if (/\?\s*$/.test(fullResponse.trim()) || /\b(gerne|if you(?:'d| would)? like|let me know|sag (?:mir )?bescheid|lass mich wissen|möchtest du|moechtest du|would you like|soll ich|want me to)\b/i.test(lastSentences)) {
-      return false;
-    }
-
-    // The response must reference SOMETHING concrete to act on. This is what separates
-    // "I will create the README" (a promise to act) from "I will keep that in mind" (a reply).
-    // Two layers: (1) a generic artifact noun (file/code/command/...), and (2) a concrete
-    // filename/path with a recognisable extension or a well-known source-file name. The second
-    // layer catches "I will create src/index.tsx" even when no generic noun is present.
-    const target =
-      /\b(file|datei|code|script|folder|ordner|command|befehl|test|component|komponente|module|modul|config|readme|function|funktion|class|klasse|endpoint|route|package|refactor|datei(en)?|verzeichnis(se)?|ordner|projekt|seite|page|website|site|interface|api|schema|migration|seed|fixture|middleware|plugin|extension|library|dependency|import|export|style|layout|template|view|model|controller|service|repository|handler|router|middleware|validator|serializer|adapter|wrapper|proxy|factory|builder|singleton|observer|strategy|decorator|utility|helper|constant|enum|type|interface|struct|trait|mixin)\b/i;
-    const filenameTarget =
-      /(?:^|[\s\"'`(])(?:[A-Za-z0-9_./-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|py|go|rs|java|c|h|cpp|hpp|cs|php|rb|swift|kt|kts|scala|sh|bash|zsh|ps1|sql|yaml|yml|toml|json|md|css|scss|less|html|htm|xml|astro|svg|png|jpg|jpeg|gif|webp|ico|woff2?|ttf|eot|wasm|env|ini|cfg|conf|lock|gradle|sbt|cmake|make|dockerfile|nginx\.conf)|\b(?:README|package\.json|tsconfig\.json|vite\.config|webpack\.config|Dockerfile|Makefile|docker-compose\.ya?ml|eslint\.config|prettier\.config|tailwind\.config|postcss\.config|babel\.config|jest\.config|vitest\.config|\.gitignore|\.env|\.editorconfig|\.prettierrc|\.eslintrc)\b)/i;
-    const intent =
-      /\b(i will|i'll|i am going to|i\s*'?m going to|im going to|let me|let's|let us|i need to|i should|i must|i have to|i shall|i want to|i plan to|i intend to|i aim to|next i('ll)?|now i('ll)?|first i('ll)?|then i('ll)?|finally i('ll)?)\b[\s\S]{0,80}\b(create|write|edit|update|change|modify|fix|add|remove|delete|run|execute|call|open|read|build|generate|install|move|copy|send|post|emit|start|refactor|check|verify|examine|inspect|review|test|compile|deploy|configure|validate|structure|optimize|format|debug|analyze|analyse|search|find|show|display|print|save|load|import|export|convert|transform|compute|calculate|connect|disconnect|merge|push|commit|publish|document|comment|explain|describe|define|implement|integrate|migrate|upgrade|downgrade|patch|rollback|restore|backup|back up|archive|extract|compress|decompress|encrypt|decrypt|sign|monitor|watch|track|prepare|set up|configure|clean|tidy|organize|organise|rename|duplicate|clone|look into|look at|look over|go through|walk through|check out|scan|parse|process|handle|respond|reply|answer|summarize|summarise|outline|sketch|draft|design|architect|plan|schedule|coordinate|orchestrate|automate|script|code|program|develop|engineer|craft|author|compose|assemble|piece together|put together|wire up|hook up|connect up|spin up|stand up|bring up|tear down|shut down|kill|terminate|stop|halt|pause|resume|continue|proceed|advance|move on|go ahead|plough on|carry on|get started|kick off|begin|commence|initiate|launch|roll out|ship|release|stage|prep|bootstrap|scaffold|initialise|initialize|populate|seed|hydrate|fill|inject|register|deregister|unregister|subscribe|unsubscribe|listen|watch|observe|notify|alert|warn|log|trace|profile|benchmark|measure|time|count|tally|total|sum|aggregate|collect|gather|fetch|retrieve|get|pull|push|upload|download|sync|replicate|mirror|backup|restore|snapshot|checkpoint|tag|label|mark|flag|toggle|switch|flip|enable|disable|activate|deactivate|turn on|turn off|power|boot|reboot|restart|reload|refresh|invalidate|purge|flush|clear|wipe|reset|nuke|destroy|obliterate|rewrite|overwrite|replace|substitute|swap|exchange|trade|map|translate|localize|localise|internationalize|internationalise|pluralize|singularize|inflect|decline|conjugate|stem|lemmatize|tokenize|parse|lex|compile|transpile|bundle|minify|uglify|beautify|prettify|lint|typecheck|type-check|type check|check|ensure|assert|confirm|guarantee|verify|validate|audit|review|inspect|examine|scrutinize|scrutinise|analyse|dissect|probe|explore|investigate|research|study|learn|understand|grok|grasp|figure out|work out|sort out|iron out|straighten out|smooth out|clean up|tidy up|polish|refine|improve|enhance|upgrade|augment|extend|expand|grow|scale|shrink|reduce|minimise|minimize|maximize|maximise|optimise|tune|tweak|adjust|calibrate|align|realign|centre|center|left|right|justify|pad|trim|strip|chomp|chop|split|join|concat|concatenate|interpolate|embed|nest|wrap|unwrap|flatten|unroll|zip|unzip|tar|untar|gzip|gunzip|bundle|unbundle|pack|unpack|serialize|deserialize|marshal|unmarshal|encode|decode|encrypt|decrypt|hash|sign|verify|authenticate|authorize|authorise|permit|allow|deny|block|filter|screen|gate|throttle|rate-limit|rate limit|queue|dequeue|enqueue|schedule|dispatch|route|forward|redirect|proxy|tunnel|bridge|relay|broker|mediate|negotiate|handshake|connect|disconnect|open|close|read|write|seek|tell|flush|sync|fsync|fdatasync|mmap|munmap|malloc|free|allocate|deallocate|acquire|release|lock|unlock|mutex|semaphore|signal|wait|notify|broadcast|multicast|unicast|stream|pipe|tee|split|join|multiplex|demultiplex|mux|demux|encode|transcode|resample|upsample|downsample|interpolate|extrapolate|smooth|sharpen|blur|filter|convolve|deconvolve|fft|ifft|dct|idct|quantize|dequantize|compress|decompress)/i;
-    // "ausführen" was removed from the verb list below - it is genuinely ambiguous in German
-    // ("ich werde das ausführen" = execute it, but "soll ich das näher ausführen?" = elaborate
-    // on it, a completely ordinary way to end a conversational answer). The execute-a-task
-    // sense stays covered by "führe durch"/"durchführen"/"fuehre aus", which are unambiguous.
-    const intentGerman =
-      /\b(ich werde|ich moechte|ich muss|ich sollte|ich will|(?:jetzt|nun|dann|zuerst|danach|zunächst|zunaechst|als nächstes|als naechstes|als erstes)\s+(?:werde\s+)?ich|ich\s+\w+\s+(?:jetzt|nun|als nächstes|als naechstes|zuerst))\b[\s\S]{0,80}\b(erstelle|erstellen|schreibe|schreiben|ändere|aendere|ändern|aendern|bearbeite|bearbeiten|aktualisiere|aktualisieren|fixe|fixen|behebe|beheben|repariere|reparieren|korrigiere|korrigieren|hinzufüge|hinzufuege|hinzufügen|hinzufuegen|ergänze|ergaenze|ergänzen|ergaenzen|entferne|entfernen|lösche|loesche|löschen|loeschen|aufrufe|aufrufen|rufe auf|rufen auf|öffne|oeffne|öffnen|oeffnen|lese|lesen|einlesen|durchlese|durchlesen|überfliege|ueberfliege|baue|bauen|generiere|generieren|installiere|installieren|verschiebe|verschieben|kopiere|kopieren|sende|senden|starte|starten|beginne|beginnen|lege an|legen an|lege los|fang an|fange an|fangen an|mach|mache|machen|prüfe|pruefe|prüfen|pruefen|checke|checken|überprüfe|ueberpruefe|kontrolliere|kontrollieren|teste|testen|validiere|validieren|verifiziere|verifizieren|schaue|schauen|gucke|gucken|sehe nach|sehen nach|sieh nach|schaue mir an|gucke mir an|sehe mir an|analysiere|analysieren|untersuche|untersuchen|durchsuche|durchsuchen|finde|finden|suche|suchen|zeige|zeigen|gebe aus|ausgeben|speichere|speichern|sichere|sichern|lade|laden|hochlade|hochladen|downloade|downloaden|importiere|importieren|exportiere|exportieren|konvertiere|konvertieren|transformiere|transformieren|berechne|berechnen|verbinde|verbinden|trenne|trennen|merge|mergen|pushe|pushen|committe|committen|publiziere|publizieren|veröffentliche|veroeffentliche|dokumentiere|dokumentieren|kommentiere|kommentieren|erkläre|erklaere|beschreibe|beschreiben|definiere|definieren|implementiere|implementieren|integriere|integrieren|migriere|migrieren|aktualisiere|updaten|patche|patchen|restore|wiederherstelle|wiederherstellen|backup|sichere|archiviere|archivieren|extrahiere|extrahieren|entpacke|entpacken|packe|packen|komprimiere|komprimieren|dekomprimiere|dekomprimieren|verschlüssele|verschluessele|entschlüssele|entschluessele|signiere|signieren|kompiliere|kompilieren|deploye|deployen|konfiguriere|konfigurieren|optimiere|optimieren|formatiere|formatieren|debugge|debuggen|strukturiere|strukturieren|organisiere|organisieren|bereinige|bereinigen|aufräume|aufraeume|umschreibe|umschreiben|überschreibe|ueberschreibe|ersetze|ersetzen|tausche|tauschen|umbenenne|umbenennen|dupliziere|duplizieren|klone|klonen|erstelle neu|lege neu an|schreibe neu|baue neu|setze auf|aufsetzen|richte ein|einrichten|konfiguriere|mache|tue|tu|erledige|erledigen|führe durch|durchführen|fuehre aus|stoße an|anstossen|triggere|triggern|aktiviere|aktivieren|deaktiviere|deaktivieren|schalte ein|einschalten|schalte aus|ausschalten|starte neu|neustarten|boote|booten|lade neu|neu laden|aktualisiere|bringe auf den neuesten stand)\b/i;
-
-    // Phase commitment: "I'll start the PLAN phase", "beginne mit Phase 2", etc. These are
-    // explicit work promises in the phase-based coding workflow and must never become the
-    // final answer without an actual phase marker or tool call. Skip the target check here
-    // because the phase IS the target — no file/command noun is needed.
-    const phaseCommitment =
-      /\b(phase|plan|explore|edit|verify|report)\b/i.test(response) &&
-      /\b(start|begin|move|beginne|starte|fahre fort|fortsetzen|gehe zu|gehe jetzt|gehe über|gehe ueber|mache weiter|begin with|beginne mit|starte mit|fortfahren|weitermachen|prüfe|pruefe|check|checke|look at|schaue|gucke|sehe nach|schaue nach|gucke nach|analysiere|untersuche|erkunde|exploriere|evaluiere|bewerte|plane|plane jetzt|entwerfe|designe|editiere|bearbeite jetzt|verifiziere|teste jetzt|reporte|berichte|fasse zusammen|dokumentiere|protokolliere|mache den|mach den|fang den|beginne den|starte den|fahre mit|mache beim|mach beim|jetzt kommt|nun kommt|kommt jetzt|kommt nun|geht los|geht's los|los geht|fangen wir an|legen wir los|packen wir|machen wir|lasst uns|lass uns|lasst mal|lass mal)\b/i.test(response);
-
-    // Intent verb AND (a concrete target (generic noun OR filename) OR a phase commitment).
-    // The target check keeps this from firing on a plain conversational "I will answer your
-    // question". Phase commitment overrides it because committing to a phase IS an explicit
-    // work promise that the run loop must not silently accept as a final answer.
-    const hasTarget = target.test(response) || filenameTarget.test(response) || phaseCommitment;
-    return hasTarget && (intent.test(response) || intentGerman.test(response));
-  }
-
-  /**
-   * True if `text` is (or is dominated by) a JSON object using the reflection evaluation
-   * schema - "quality"/"issues"/"suggestions"/"shouldRetry" - rather than prose. Used to stop
-   * a confused reflection-pass model from having its own self-critique JSON adopted as the
-   * user-facing response (see Reflection & Self-Improvement Loop).
-   */
-  private looksLikeReflectionSchemaLeak(text: string): boolean {
-    const trimmed = text.trim();
-    const candidate = trimmed.startsWith("```")
-      ? trimmed.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim()
-      : trimmed;
-    if (!candidate.startsWith("{") || !candidate.endsWith("}")) return false;
-
-    try {
-      const parsed = JSON.parse(candidate) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object") {
-        const keys = Object.keys(parsed);
-        const schemaKeyHits = ["quality", "issues", "suggestions", "shouldRetry"].filter((k) =>
-          keys.includes(k)
-        ).length;
-        return schemaKeyHits >= 2;
-      }
-    } catch {
-      // Not valid JSON at all - not a schema leak, just an unusual (but real) answer.
-    }
-    return false;
-  }
-
-  private extractAllToolCalls(response: string): {
-    calls: Array<{ toolName: string; input: Record<string, unknown> }>;
-    markerCount: number;
-    unparsed: string[];
-  } {
-    const calls: Array<{ toolName: string; input: Record<string, unknown> }> = [];
-    const unparsed: string[] = [];
-    let markerCount = 0;
-
-    // Heredoc write format FIRST — this is the safest way for weak local models to write
-    // a file: the body between the header and [/TOOL] is taken verbatim, so the model
-    // never has to JSON-escape newlines/quotes or land the exact `"})]` terminator (the
-    // #1 source of tool-call syntax leaking into written files). Matched blocks are cut
-    // from the text so the JSON [TOOL:...] scanner below never re-parses the header line.
-    const heredoc = this.extractHeredocCalls(response);
-    for (const c of heredoc.calls) calls.push(c);
-    markerCount += heredoc.markerCount;
-    for (const u of heredoc.unparsed) unparsed.push(u);
-    response = heredoc.remaining;
-
-    // Extract [TOOL:...] format (legacy)
-    let fromIndex = 0;
-    while (true) {
-      const markerIndex = response.indexOf("[TOOL:", fromIndex);
-      if (markerIndex < 0) break;
-
-      markerCount++;
-      const scanResult = this.scanBracketPayload(response, markerIndex + "[TOOL:".length);
-      if (!scanResult) {
-        fromIndex = markerIndex + "[TOOL:".length;
-        continue;
-      }
-
-      const body = scanResult.body;
-      const parsed = this.parseBracketBody(body);
-      if (parsed) {
-        calls.push(parsed);
-      } else {
-        unparsed.push(`[TOOL:${body}]`);
-      }
-
-      fromIndex = scanResult.endIndex + 1;
-    }
-
-    // Extract <|tool_call>call:toolName(...)<tool_call|> format
-    fromIndex = 0;
-    while (true) {
-      const markerIndex = response.indexOf("<|tool_call>call:", fromIndex);
-      if (markerIndex < 0) break;
-
-      markerCount++;
-      const afterPrefix = response.slice(markerIndex + "<|tool_call>call:".length);
-      const toolNameMatch = afterPrefix.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*\(/);
-      if (!toolNameMatch?.[1]) {
-        fromIndex = markerIndex + "<|tool_call>call:".length;
-        continue;
-      }
-
-      const toolName = toolNameMatch[1];
-      const openParenPos = afterPrefix.indexOf("(");
-      const closingMarker = ")<tool_call|>";
-      const closingPos = afterPrefix.indexOf(closingMarker);
-
-      if (openParenPos >= 0 && closingPos > openParenPos) {
-        const body = afterPrefix.slice(openParenPos + 1, closingPos);
-        const args = this.parseLooseObject(body);
-        if (args) {
-          const parsed = this.resolveToolNameAndInput(toolName, args);
-          if (parsed) {
-            calls.push(parsed);
-          }
-        } else if (this.canUseFallbackEmptyArgs(toolName)) {
-          // Fallback: try calling with empty args if parsing failed (only for stateless tools)
-          const parsed = this.resolveToolNameAndInput(toolName, {});
-          if (parsed) {
-            this.logger.debug("[PARSER] Fallback: <|tool_call> format with empty args", { toolName, body });
-            calls.push(parsed);
-          } else {
-            unparsed.push(`<|tool_call>call:${toolName}(${body})<tool_call|>`);
-          }
-        } else {
-          // Don't fallback for stateful tools - incomplete args are too risky
-          unparsed.push(`<|tool_call>call:${toolName}(${body})<tool_call|>`);
-        }
-        fromIndex = markerIndex + "<|tool_call>call:".length + closingPos + closingMarker.length;
-      } else {
-        fromIndex = markerIndex + "<|tool_call>call:".length;
-      }
-    }
-
-    // Extract call:toolName(...) and call:toolName{...} formats (Claude 5 API)
-    fromIndex = 0;
-    while (true) {
-      const callIndex = response.indexOf("call:", fromIndex);
-      if (callIndex < 0) break;
-
-      // Skip if this is part of <|tool_call>call: (already handled above)
-      if (callIndex > 0 && response.slice(callIndex - 17, callIndex) === "<|tool_call>call:") {
-        fromIndex = callIndex + "call:".length;
-        continue;
-      }
-
-      markerCount++;
-      const afterCall = response.slice(callIndex + "call:".length);
-
-      // Try to match: call:toolName(...) with parens
-      let callMatch = afterCall.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*\(/);
-      let toolName = callMatch?.[1];
-      let openParenPos = callMatch?.[0].length ? callMatch[0].length - 1 : -1;
-
-      // If no parens, try: call:toolName{...} without parens (compact format)
-      if (!toolName) {
-        callMatch = afterCall.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*\{/);
-        if (callMatch?.[1]) {
-          toolName = callMatch[1];
-          openParenPos = callMatch[0].length - 1; // Position of {
-          // Handle as brace payload
-          const braceResult = this.scanBracketPayload(afterCall, openParenPos + 1);
-          if (braceResult) {
-            const body = braceResult.body;
-            const args = this.parseLooseObject(body);
-            if (args) {
-              const parsed = this.resolveToolNameAndInput(toolName, args);
-              if (parsed) {
-                calls.push(parsed);
-              }
-            } else {
-              unparsed.push(`call:${toolName}{${body}}`);
-            }
-            fromIndex = callIndex + "call:".length + braceResult.endIndex + 1;
-            continue;
-          }
-        }
-        fromIndex = callIndex + "call:".length;
-        continue;
-      }
-
-      const scanResult = this.scanBracketPayload(afterCall, openParenPos + 1);
-      if (!scanResult) {
-        fromIndex = callIndex + "call:".length;
-        continue;
-      }
-
-      const body = scanResult.body;
-      const args = this.parseLooseObject(body);
-      if (args) {
-        const parsed = this.resolveToolNameAndInput(toolName, args);
-        if (parsed) {
-          calls.push(parsed);
-        }
-      } else if (toolName && /^[A-Za-z_][A-Za-z0-9_\-]*$/.test(toolName) && this.canUseFallbackEmptyArgs(toolName)) {
-        // Fallback: try calling with empty args if parsing failed (only for stateless tools)
-        this.logger.debug("[PARSER] Fallback: call format with empty args", { toolName, body });
-        const parsed = this.resolveToolNameAndInput(toolName, {});
-        if (parsed) {
-          calls.push(parsed);
-        } else {
-          unparsed.push(`call:${toolName}(${body})`);
-        }
-      } else {
-        unparsed.push(`call:${toolName}(${body})`);
-      }
-
-      fromIndex = callIndex + "call:".length + scanResult.endIndex + 1;
-    }
-
-    return { calls, markerCount, unparsed };
-  }
-
-  /**
-   * Parses a single [TOOL:...] bracket body into a tool call, using the same variant
-   * matching as extractToolCall. Kept standalone (not shared code) so extractToolCall's
-   * hardened malformed-input handling stays untouched - this only backs the additive
-   * multi-call batch path in extractAllToolCalls above.
-   */
-  private parseBracketBody(body: string): { toolName: string; input: Record<string, unknown> } | undefined {
-    // name(...) form. The old regex `\(([^]*?)\)` matched lazily up to the *first* `)`,
-    // which truncated any argument value containing parentheses (e.g. a document with
-    // "(HTN)" or "(Agent Evolution)") mid-string and dropped the whole call. Extract the
-    // argument span manually instead: everything after the first `(`, minus an optional
-    // trailing `)`. Note scanBracketPayload accepts `)` as a depth-0 terminator, so `body`
-    // usually already ends at the object's closing `}` with the call's `)` stripped - the
-    // optional-strip handles both that case and a body that still carries the `)`.
-    const parenNameMatch = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*\(/);
-    if (parenNameMatch?.[1]) {
-      let inner = body.slice(body.indexOf("(") + 1).trim();
-      if (inner.endsWith(")")) inner = inner.slice(0, -1).trim();
-
-      // A parenthesised argument list that is NOT a JSON object is a key=value list, e.g.
-      // `filesystem(action="write", path="a.md", content="…")`. Handing that to the loose JSON
-      // reader produced keys with the `=` still attached - `action=`, `path=` - so the call
-      // carried no recognisable action, no path and no content, and the write silently did
-      // nothing. There is already a correct key=value reader; it just ran too late to be
-      // reached, because this branch "succeeded" with garbage first.
-      //
-      // The detection MUST be anchored to the call's own FIRST key, not a scan for "does `=`
-      // appear anywhere in this text" - `content` for an HTML/JSX write is full of `attr="value"`
-      // pairs, so an unanchored test was true for every such call regardless of what syntax the
-      // call itself actually used. That misrouted a normal colon-style call
-      // (`filesystem(action:"write", path:"index.html", content:"<meta charset=\"UTF-8\">...")`)
-      // through this key=value reader, which scans the WHOLE blob (including the giant `content`
-      // string) for `word=` pairs and reconstructs bogus top-level keys from the markup inside
-      // it (`charset`, `viewBox`, `cx`, ...) while `action` - written with `:`, so never matched
-      // by this reader's `=`-only pattern - silently disappears. This is why "every file but the
-      // HTML one" kept failing: JS/CSS/JSON content rarely contains `word="value"` sequences
-      // dense enough to trigger the false positive; markup always does.
-      const firstKeySeparator = inner.match(/^\s*[A-Za-z_][A-Za-z0-9_\-]*\s*([:=])/)?.[1];
-      if (!inner.startsWith("{") && firstKeySeparator === "=") {
-        const pairArgs = this.parseHeredocHeader(this.unwrapHeaderParens(inner));
-        if (Object.keys(pairArgs).length > 0) {
-          return this.resolveToolNameAndInput(parenNameMatch[1], pairArgs);
-        }
-      }
-
-      const args = this.parseLooseObject(inner || "{}");
-      if (args) return this.resolveToolNameAndInput(parenNameMatch[1], args);
-    }
-
-    const equalsMatch = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*=\s*(\{[^]*\})/);
-    if (equalsMatch?.[1]) {
-      const args = this.parseLooseObject(equalsMatch[2] ?? "{}");
-      if (args) return this.resolveToolNameAndInput(equalsMatch[1], args);
-    }
-
-    const compactObjectMatch = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*(\{[^]*\})/);
-    if (compactObjectMatch?.[1]) {
-      const args = this.parseLooseObject(compactObjectMatch[2] ?? "{}");
-      if (args) return this.resolveToolNameAndInput(compactObjectMatch[1], args);
-    }
-
-    const fallbackMatch = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s*[:=\(\{](.*)$/);
-    if (fallbackMatch?.[1]) {
-      const toolName = fallbackMatch[1];
-      const tail = fallbackMatch[2] ?? "";
-      const firstBrace = tail.indexOf("{");
-      const lastBrace = tail.lastIndexOf("}");
-      if (firstBrace >= 0 && lastBrace > firstBrace) {
-        const args = this.parseLooseObject(tail.slice(firstBrace, lastBrace + 1));
-        if (args) return this.resolveToolNameAndInput(toolName, args);
-      }
-    }
-
-    // Variant E: space-separated key=value args on one line, e.g.
-    //   filesystem action=write path=./report.md content="# Title\n- item (source) <url>"
-    // Weaker models routinely emit this instead of JSON or the [/TOOL] heredoc. Every JSON/
-    // brace variant above fails on it, so the whole call — usually a file write — was dropped
-    // as unparsed and the file was never written (the checklist's "save report" step then
-    // failed). Runs late so it never shadows a genuine JSON payload. Quote-aware so values may
-    // contain '(', ')', '<', '>' and escaped newlines.
-    const kvNameMatch = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)\s+([\s\S]+)$/);
-    if (kvNameMatch?.[1] && kvNameMatch[2] && /^[A-Za-z_][A-Za-z0-9_\-]*\s*=/.test(kvNameMatch[2].trimStart())) {
-      const args = this.parseSpaceSeparatedKeyValues(kvNameMatch[2]);
-      if (Object.keys(args).length > 0) {
-        return this.resolveToolNameAndInput(kvNameMatch[1], args);
-      }
-    }
-
-    // Last resort: if we can extract just the tool name with no arguments
-    // For stateless tools (shell, filesystem, etc), call with empty args
-    // For stateful tools (browser, etc), better to fail than execute with incomplete state
-    const toolNameOnly = body.match(/^([A-Za-z_][A-Za-z0-9_\-]*)(?:\s|$)/);
-    if (toolNameOnly?.[1]) {
-      const toolName = toolNameOnly[1];
-
-      if (this.canUseFallbackEmptyArgs(toolName)) {
-        this.logger.debug("[PARSER] Fallback: stateless tool with empty args", { toolName, body });
-        return this.resolveToolNameAndInput(toolName, {});
-      } else {
-        this.logger.debug("[PARSER] Fallback rejected for stateful tool", { toolName, body, reason: "requires_specific_args" });
-        // Don't use fallback for stateful tools like browser that need specific parameters
-      }
-    }
-
-    return undefined;
-  }
-
-
-  /**
-   * Parse space-separated `key=value` pairs from a one-line bracket tool call, where values
-   * may be bare (`action=write`), double- or single-quoted, and quoted values may contain
-   * spaces, parentheses, angle brackets and escaped characters. Quoted values are unescaped
-   * (`\n`→newline, `\t`, `\r`, `\"`, `\\`) so a model that wrote `content="a\nb"` produces a
-   * file with a real line break. Bare values are taken verbatim.
-   */
-  private parseSpaceSeparatedKeyValues(rest: string): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    // Value alternatives: "double" | 'single' | bareword. The quoted forms allow escaped
-    // characters (\\.) so an internal \" does not end the value early.
-    const pairRe = /([A-Za-z_][A-Za-z0-9_\-]*)\s*=\s*("((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(\S+))/g;
-    let m: RegExpExecArray | null;
-    while ((m = pairRe.exec(rest)) !== null) {
-      const key = m[1];
-      if (!key) continue;
-      if (m[3] !== undefined) out[key] = this.unescapeInlineValue(m[3]);
-      else if (m[4] !== undefined) out[key] = this.unescapeInlineValue(m[4]);
-      else out[key] = m[5] ?? "";
-    }
-    return out;
-  }
-
-  /** Unescape the common backslash sequences a model uses inside a quoted tool-call value. */
-  private unescapeInlineValue(value: string): string {
-    return value.replace(/\\(["'\\nrt])/g, (_match, ch: string) => {
-      switch (ch) {
-        case "n": return "\n";
-        case "r": return "\r";
-        case "t": return "\t";
-        default: return ch; // \" \' \\
-      }
-    });
+    return detectForwardIntentClaim(response);
   }
 
   private buildToolCallSignature(toolName: string, input: Record<string, unknown>): string {
@@ -4100,1082 +981,32 @@ export class Agent {
     return `${toolName}:${stable}`;
   }
 
-  private deriveToolRecoveryHint(toolName: string, toolInput: Record<string, unknown>, error: string): string | undefined {
-    const normalizedTool = toolName.toLowerCase();
-    const normalizedError = error.toLowerCase();
-
-    if (normalizedTool === "shell") {
-      if (/(grep|sed|awk|tail|head)/.test(String(toolInput["command"] ?? "")) && /(not found|konnte nicht gefunden|wurde nicht gefunden)/.test(normalizedError)) {
-        return "Shell hint: On Windows use PowerShell-compatible commands or run the command via bash. Do not use Linux paths like /home/...";
-      }
-      if (/(\/home\/|\/dev\/null)/.test(String(toolInput["command"] ?? ""))) {
-        return "Shell hint: Linux path detected. Adjust paths for Windows (e.g. C:/... or relative workspace paths).";
-      }
-    }
-
-    // Filesystem recovery hints in English: recovery steps are LLM/agent-specific, not user-facing.
-    if (normalizedTool === "filesystem") {
-      // Some OpenAI-compatible backends occasionally combine a text marker for the local
-      // checklist tool with a stale native `filesystem` envelope. Executing
-      // filesystem({action:"todo"}) can never be useful; say precisely what crossed wires
-      // instead of making the model infer it from the filesystem action list.
-      if (String(toolInput["action"] ?? "").trim().toLowerCase() === "todo" && /unknown action/.test(normalizedError)) {
-        return "Protocol hint: 'todo' is the checklist TOOL NAME, not a filesystem action. Do not call filesystem with action:'todo'. Continue the current coding step, or call todo only as todo({action:'update', id:<step id>, status:'in_progress'|'done'}).";
-      }
-      if (/oldstring is not unique/.test(normalizedError)) {
-        return "Expand oldString with more surrounding context to make it unique, or set replaceAll:true to replace all occurrences. For a very long or highly repetitive block, action:'edit_lines' with startLine/endLine is often simpler than making oldString unique.";
-      }
-      if (/oldstring not found/.test(normalizedError)) {
-        return "Re-read the file with action:'read' to see the exact text, then copy it exactly including indentation; do not retype from memory. If the block is very long, action:'edit_lines' with the line numbers from that read avoids matching text altogether.";
-      }
-      if (/path is outside|outside shared workspace|outside basepath scope/.test(normalizedError)) {
-        return "Use a path relative to the project root: no leading /, no drive letter, no .. traversal. Example: 'src/app.ts' instead of 'C:/...'.";
-      }
-      if (/(file not found|path not found)/.test(normalizedError)) {
-        return "Call action:'list' on the parent directory first to confirm the path exists. Example: list the directory before trying to read.";
-      }
-      if (/refusing to write invalid json/.test(normalizedError)) {
-        return "Make a targeted edit instead of rewriting the whole file: use action:'edit' with oldString and newString to surgically fix the JSON.";
-      }
-      if (/read-before-write/.test(normalizedError)) {
-        return "You must call action:'read' on this path first before modifying it. Read the file, then use edit or write.";
-      }
-      if (/requires string field.*content/.test(normalizedError)) {
-        return "For write/append, pass the full content as a string in the 'content' field. Use \\n for newlines and \\\\ for backslashes.";
-      }
-    }
-
-    if (normalizedTool === "browser") {
-      if (/selector is required/.test(normalizedError)) {
-        return "Browser hint: click needs a CSS 'selector'. For type, either pass 'selector' + 'text', or click/focus the field first and then call type with just 'text' to type into the focused element.";
-      }
-      if (/type requires 'text'/.test(normalizedError)) {
-        return "Browser hint: the type action needs a non-empty 'text' value (optionally a 'selector' too).";
-      }
-      if (/browser session '.*' not found|sessionid is required/.test(normalizedError)) {
-        return "Browser hint: that sessionId does not exist (it may have expired, been closed, or been mistyped/misremembered). Do NOT keep retrying the same sessionId - either omit sessionId entirely (uses/creates the shared default session), or call launch/screenshot_url with newSession:true to start a fresh one, and use the EXACT sessionId that call's own result returns for every call after it.";
-      }
-    }
-
-    if (normalizedTool === "task" && /unknown task action/.test(normalizedError)) {
-      return "Task hint: Allowed actions are create, list, get, update, start, complete, fail, delete.";
-    }
-
-    if (normalizedTool === "history" && /unknown history action/.test(normalizedError)) {
-      return "History hint: Allowed actions are search, list_conversations, get_messages, get_conversation.";
-    }
-
-    // Gateway (Discord/Telegram/Webhook outbound) — steer the agent to self-serve: discover
-    // the available config + its default channel, then retry send. These are the config-level
-    // failures that field-name aliasing cannot fix; a clear recovery path lets the agent
-    // operate the gateway autonomously instead of stalling.
-    if (normalizedTool === "gateway") {
-      if (/no matching enabled gateway config/.test(normalizedError)) {
-        return "Gateway hint: First call gateway with action:'list_configs' to see the enabled portals and their ids. Then call action:'send' — pass configId (or portal, e.g. 'discord') for the one you want, plus message. Do NOT invent a configId.";
-      }
-      if (/no target id provided/.test(normalizedError)) {
-        return "Gateway hint: This config has no default channel. Call action:'list_configs' to read each config's defaultTarget; if one is present, retry send with that config. Otherwise set channelId to the exact Discord channel id (a numeric snowflake) you want to post to.";
-      }
-      if (/requires field 'message'/.test(normalizedError)) {
-        return "Gateway hint: action:'send' needs the message text in the 'message' field (aliases content/text/body also work). Put the full report text there.";
-      }
-      if (/unknown gateway action|action is required/.test(normalizedError)) {
-        return "Gateway hint: Allowed actions are 'list_configs' (discover portals/channels) and 'send' (deliver a message). Use list_configs first if unsure which portal/channel exists.";
-      }
-    }
-
-    if (/unknown tool/.test(normalizedError)) {
-      return "Tool hint: Check the tool name against the available tools and use a known alias if applicable.";
-    }
-
-    return undefined;
-  }
-
-  /**
-   * Provider/native-call framing can be wrong independently of the model's actual work.
-   * Treat this narrow, known cross-tool mix-up as a recoverable protocol error: the normal
-   * tool result (including its repair hint) still reaches the model, but three copies must
-   * not make the coding run abort before it gets a chance to use that hint.
-   */
-  private isRecoverableToolProtocolFailure(
-    toolName: string | undefined,
-    input: Record<string, unknown> | undefined,
-    result: ToolResult
-  ): boolean {
-    if (result.success || !result.error || toolName?.toLowerCase() !== "filesystem") return false;
-    const action = typeof input?.["action"] === "string" ? input["action"].trim().toLowerCase() : "";
-    return action === "todo" && /unknown action:\s*todo\b/i.test(result.error);
-  }
-
-  /**
-   * Deterministic, non-LLM repair: snaps invalid enum-typed parameter values (e.g. a
-   * misspelled `action`) to the nearest value declared in the tool's own schema.
-   */
-  private deriveMechanicalRepair(
-    toolName: string,
-    toolInput: Record<string, unknown>
-  ): { toolName: string; input: Record<string, unknown> } | undefined {
-    const definition = this.executor.getToolDefinitions().find((d) => d.name === toolName);
-    const properties = (definition?.parameters as { properties?: Record<string, { enum?: unknown[] }> } | undefined)
-      ?.properties;
-    if (!properties) return undefined;
-
-    let changed = false;
-    const correctedInput: Record<string, unknown> = { ...toolInput };
-
-    // 1. Reconcile field NAMES against the schema before looking at values.
-    //
-    // Models mix conventions constantly - `old_string` for `oldString`, `max_results` for
-    // `maxResults`, `file_path` for `path`. Each of those is a perfectly well-formed call that
-    // fails on a spelling technicality, and renaming the key is a deterministic fix that needs
-    // no model round-trip. Matching is done on a normalised form (lowercase, punctuation
-    // stripped), so only genuine case/separator variants collapse onto a schema field.
-    const normalizeKey = (key: string): string => key.replace(/[^a-z0-9]/gi, "").toLowerCase();
-    const schemaByNormalized = new Map(Object.keys(properties).map((key) => [normalizeKey(key), key]));
-
-    /** Semantic aliases: different words for the same parameter, which normalisation cannot catch. */
-    const SEMANTIC_ALIASES: Record<string, readonly string[]> = {
-      path: ["filepath", "filename", "file", "targetpath", "target"],
-    };
-
-    for (const [inputKey, value] of Object.entries(toolInput)) {
-      if (inputKey in properties) continue;
-      const normalized = normalizeKey(inputKey);
-
-      let schemaKey = schemaByNormalized.get(normalized);
-      if (!schemaKey) {
-        schemaKey = Object.keys(SEMANTIC_ALIASES).find(
-          (candidate) => candidate in properties && SEMANTIC_ALIASES[candidate]!.includes(normalized)
-        );
-      }
-      // Never overwrite a value the model already supplied under the correct name.
-      if (!schemaKey || correctedInput[schemaKey] !== undefined) continue;
-
-      correctedInput[schemaKey] = value;
-      delete correctedInput[inputKey];
-      changed = true;
-    }
-
-    // 2. Enum values: fix a near-miss spelling of an allowed value.
-    for (const [key, schema] of Object.entries(properties)) {
-      const enumValues = Array.isArray(schema?.enum)
-        ? schema.enum.filter((v): v is string => typeof v === "string")
-        : undefined;
-      if (!enumValues || enumValues.length === 0) continue;
-
-      // Read from correctedInput: a key renamed in step 1 must still get its value checked.
-      const current = correctedInput[key];
-      if (typeof current !== "string" || current.trim().length === 0) continue;
-      if (enumValues.includes(current)) continue;
-
-      const nearest = this.nearestEnumMatch(current, enumValues);
-      if (nearest) {
-        correctedInput[key] = nearest;
-        changed = true;
-      }
-    }
-
-    if (!changed) return undefined;
-    return { toolName, input: correctedInput };
-  }
-
-  private nearestEnumMatch(value: string, candidates: string[]): string | undefined {
-    const normalized = value.trim().toLowerCase();
-    let best: string | undefined;
-    let bestDistance = Infinity;
-
-    for (const candidate of candidates) {
-      const candidateNormalized = candidate.toLowerCase();
-      if (candidateNormalized === normalized) return candidate;
-      const distance = this.levenshtein(normalized, candidateNormalized);
-      const threshold = Math.max(2, Math.floor(candidateNormalized.length * 0.4));
-      if (distance <= threshold && distance < bestDistance) {
-        best = candidate;
-        bestDistance = distance;
-      }
-    }
-
-    return best;
-  }
-
-  private levenshtein(a: string, b: string): number {
-    const rows = a.length + 1;
-    const cols = b.length + 1;
-    const matrix: number[][] = Array.from({ length: rows }, (_, i) => {
-      const row = new Array<number>(cols).fill(0);
-      row[0] = i;
-      return row;
-    });
-    for (let j = 0; j < cols; j++) {
-      const row = matrix[0];
-      if (row) row[j] = j;
-    }
-
-    for (let i = 1; i < rows; i++) {
-      for (let j = 1; j < cols; j++) {
-        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-        const current = matrix[i];
-        const previous = matrix[i - 1];
-        if (!current || !previous) continue;
-        current[j] = Math.min(
-          previous[j]! + 1,
-          current[j - 1]! + 1,
-          previous[j - 1]! + cost
-        );
-      }
-    }
-
-    return matrix[rows - 1]?.[cols - 1] ?? Math.max(a.length, b.length);
-  }
-
-  /**
-   * Best-effort JSON extraction from an LLM response: handles raw JSON, JSON wrapped in
-   * markdown code fences, and JSON embedded with surrounding prose.
-   */
-  private extractJsonObject(text: string): Record<string, unknown> | undefined {
-    const trimmed = text.trim();
-    const tryParse = (raw: string): Record<string, unknown> | undefined => {
-      try {
-        const parsed = JSON.parse(raw) as unknown;
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : undefined;
-      } catch {
-        return undefined;
-      }
-    };
-
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    const candidate = fenced?.[1]?.trim() ?? trimmed;
-
-    const direct = tryParse(candidate);
-    if (direct) return direct;
-
-    const start = candidate.indexOf("{");
-    const end = candidate.lastIndexOf("}");
-    if (start >= 0 && end > start) {
-      return tryParse(candidate.slice(start, end + 1));
-    }
-
-    return undefined;
-  }
-
-  /**
-   * Attempts to produce a corrected {toolName, input} for a failed tool call: first via
-   * deterministic schema-based fixes, then (if none apply) by asking the LLM for a
-   * targeted correction. Returns undefined if no repair could be derived.
-   */
-  /**
-   * Self-repair may fix the SHAPE of a call. It must never touch the payload.
-   *
-   * Two ways it silently destroyed a file, both observed:
-   *   - It set `allowEmpty: true`. The empty-content error explains that flag as the way to
-   *     write a 0-byte file on purpose, and the repair model reads that error - so it did the
-   *     one thing that makes the complaint go away, turning "this write was truncated" into
-   *     "wrote an empty file, successfully".
-   *   - It re-emitted the call with a shortened or missing `content`. A small repair model
-   *     asked to fix a call carrying a 6KB HTML document will not reproduce that document; it
-   *     produces something shorter, and the user's file is quietly replaced by it.
-   *
-   * So: the file body must come out of a repair byte-identical to how it went in. Aliases are
-   * resolved on both sides first, which still permits the useful repair of moving a body from
-   * `file_text` to `content`. Anything else discards the repair - the acting model, which
-   * actually has the content, then gets the error and can re-send it.
-   */
-  private sanitizeRepairedInput(
-    toolName: string,
-    original: Record<string, unknown>,
-    repaired: Record<string, unknown>
-  ): Record<string, unknown> | undefined {
-    if (toolName === "browser") return this.sanitizeBrowserRepair(original, repaired);
-    if (toolName !== "filesystem") return repaired;
-
-    const next = { ...repaired };
-    if (original["allowEmpty"] !== true) delete next["allowEmpty"];
-
-    const action = String(next["action"] ?? original["action"] ?? "").toLowerCase();
-    if (action !== "write" && action !== "append") return next;
-
-    const originalContent = extractFileContent(original, String(original["path"] ?? ""));
-    const repairedContent = extractFileContent(next, String(next["path"] ?? ""));
-    if (originalContent !== repairedContent) {
-      this.logger.warn("[SELF-REPAIR] Discarded a repair that altered the file body", {
-        toolName,
-        originalLength: originalContent?.length ?? null,
-        repairedLength: repairedContent?.length ?? null,
-      });
-      return undefined;
-    }
-    return next;
-  }
-
-  /**
-   * Same principle as the filesystem guard above, applied to the browser tool's own payload
-   * fields: a failed call is almost always a SHAPE problem (bad/stale sessionId, wrong selector,
-   * missing param) that has nothing to do with the actual script or text being sent - but nothing
-   * stops the repair LLM from also "fixing" that payload while it's at it, e.g. shortening a long
-   * evaluate() script or rewording the text passed to action:"type". Both would silently run
-   * something other than what the acting model intended. Scoped to the two payload fields that
-   * actually carry meaningful, hard-to-reproduce content; every other browser field (selector,
-   * sessionId, url, ...) is exactly the kind of thing a repair is supposed to be allowed to touch.
-   */
-  private sanitizeBrowserRepair(
-    original: Record<string, unknown>,
-    repaired: Record<string, unknown>
-  ): Record<string, unknown> | undefined {
-    const next = { ...repaired };
-    for (const field of ["script", "text"]) {
-      if (!(field in original) && !(field in next)) continue;
-      const originalValue = original[field];
-      const repairedValue = next[field];
-      if (originalValue === undefined && repairedValue === undefined) continue;
-      if (originalValue === repairedValue) continue;
-      this.logger.warn("[SELF-REPAIR] Discarded a browser repair that altered the payload field", {
-        field,
-        originalLength: typeof originalValue === "string" ? originalValue.length : null,
-        repairedLength: typeof repairedValue === "string" ? repairedValue.length : null,
-      });
-      return undefined;
-    }
-    return next;
-  }
-
-  private async attemptSelfRepair(
-    toolName: string,
-    toolInput: Record<string, unknown>,
-    error: string,
-    mechanicalHint: string | undefined
-  ): Promise<{ toolName: string; input: Record<string, unknown> } | undefined> {
-    const mechanicalFix = this.deriveMechanicalRepair(toolName, toolInput);
-    if (mechanicalFix) return mechanicalFix;
-
-    const definition = this.executor.getToolDefinitions().find((d) => d.name === toolName);
-    if (!definition) return undefined;
-
-    try {
-      const messages: LLMMessage[] = [
-        {
-          role: "system",
-          content:
-            'You repair a single failed tool call. Given the tool\'s JSON schema, the input that failed, and the error, ' +
-            'return ONLY a JSON object of the form {"input": {...corrected parameters...}} using the same tool. ' +
-            "Keep every parameter that isn't implicated by the error unchanged. " +
-            'If you cannot determine a fix, return {"input": null}.',
-        },
-        {
-          role: "user",
-          content: [
-            `Tool: ${toolName}`,
-            `Schema: ${JSON.stringify(definition.parameters)}`,
-            `Failed input: ${JSON.stringify(toolInput)}`,
-            `Error: ${error}`,
-            mechanicalHint ? `Hint: ${mechanicalHint}` : undefined,
-          ]
-            .filter((line): line is string => Boolean(line))
-            .join("\n"),
-        },
-      ];
-
-      // Generous on purpose: a reasoning model spends a large chunk of its budget on hidden
-      // "thinking" tokens before ever emitting the actual JSON fix, so a tight cap here cut the
-      // real answer off (finish_reason "length") before it was ever written - see the same
-      // reasoning at every other internal helper call's maxTokens in this file.
-      const response = await this.provider.generate(messages, { temperature: 0, maxTokens: 4000 });
-      const parsed = this.extractJsonObject(response.content);
-      const correctedInput = parsed?.["input"];
-      if (!correctedInput || typeof correctedInput !== "object" || Array.isArray(correctedInput)) return undefined;
-      if (JSON.stringify(correctedInput) === JSON.stringify(toolInput)) return undefined;
-
-      return { toolName, input: correctedInput as Record<string, unknown> };
-    } catch (repairError) {
-      this.logger.warn("Self-repair LLM correction failed", {
-        toolName,
-        error: repairError instanceof Error ? repairError.message : String(repairError),
-      });
-      return undefined;
-    }
-  }
-
-  private parseBooleanSetting(raw: string | undefined, fallback: boolean): boolean {
-    if (raw === undefined) return fallback;
-    const normalized = raw.trim().toLowerCase();
-    if (["1", "true", "yes", "on"].includes(normalized)) return true;
-    if (["0", "false", "no", "off"].includes(normalized)) return false;
-    return fallback;
-  }
-
-  private parseNumberSetting(raw: string | undefined, fallback: number, min: number, max?: number): number {
-    if (raw === undefined) return fallback;
-    const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) return fallback;
-    const bounded = Math.max(min, max !== undefined ? Math.min(max, parsed) : parsed);
-    return Math.floor(bounded);
-  }
-
-  private parseFloatSetting(raw: string | undefined, fallback: number, min: number, max?: number): number {
-    if (raw === undefined) return fallback;
-    const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) return fallback;
-    return Math.max(min, max !== undefined ? Math.min(max, parsed) : parsed);
-  }
-
-  /** Parses a JSON array setting of lowercase slug/name strings - shared by ENABLED_SKILLS and ENABLED_OPTIONAL_TOOLS. */
-  private parseSlugListSetting(rawValue: string | undefined): string[] {
-    if (!rawValue || rawValue.trim().length === 0) return [];
-    try {
-      const parsed = JSON.parse(rawValue) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((item): item is string => typeof item === "string")
-        .map((item) => item.trim().toLowerCase())
-        .filter((item) => item.length > 0 && /^[a-z0-9_-]+$/.test(item));
-    } catch {
-      return [];
-    }
-  }
-
-  private parseSkillBehavior(raw: string | undefined, fallback: "automatic" | "active"): "automatic" | "active" {
-    if (!raw) return fallback;
-    const normalized = raw.trim().toLowerCase();
-    if (normalized === "automatic" || normalized === "auto") return "automatic";
-    if (normalized === "active" || normalized === "all_activated") return "active";
-    return fallback;
-  }
-
+  /** Settings-backed controls for one run; parsing and defaults live in config/runtime-controls-loader.ts. */
   private async loadRuntimeControls(): Promise<AgentRuntimeControls> {
-    const defaults: any = {
+    return this.runtimeControlsLoader.loadRuntimeControls({
       maxIterations: this.maxIterations,
       timeoutMs: this.timeoutMs,
-      shellToolTimeoutMs: 120_000,
-      httpToolTimeoutMs: 60_000,
-      browserToolTimeoutMs: 120_000,
-      gitToolTimeoutMs: 120_000,
       qualityPassTimeoutMs: Agent.QUALITY_PASS_TIMEOUT_MS,
       enableAutoMemory: this.enableAutoMemory,
       enableReflection: this.enableReflection,
-      reflectionMaxRetries: this.enableReflection ? 1 : 0,
-      reflectionStoreMemory: false,
-      reflectionMetaReview: false,
-      reflectionPostIteration: true,
-      reflectionPostIterationMinQuality: "adequate",
-      codingMaxIterations: 60,
-      codingEnableReflection: false,
-      codingEnableVerify: false,
-      lightweightMaxIterations: 10,
-      chatbotMaxIterations: 5,
-      costBudgetUsd: 0,
-      costGovernorStop: false,
-      autoDowngrade: false,
-      enableVerify: false,
-      verifyMaxFixAttempts: 1,
-      verifyDeriveConstraints: true,
-      checklistEnabled: false,
-      checklistMinComplexity: "medium",
-      // 3 gives the model two genuine repair chances (each failure now injects a concrete
-      // repair instruction, so retries are productive rather than blind) before a step is
-      // skipped — a better default especially for smaller models that need more tries.
-      checklistMaxItemAttempts: 3,
-      checklistSkippedPolicy: "soft",
-      runJournalEnabled: true,
-      enableVision: true,
-      reasonerUseToolMinConfidence: 0.65,
       maxConsecutiveToolFailures: this.maxConsecutiveToolFailures,
       maxRepeatedToolCall: this.maxRepeatedToolCall,
-      protocolErrorRecovery: true,
       staleReadLoopThreshold: this.staleReadLoopThreshold,
-      selfRepairEnabled: true,
-      // Two, not one: the first attempt is usually the free mechanical fix (a renamed field,
-      // a corrected enum), which leaves no budget for the targeted LLM correction when the
-      // mechanical guess was not the right one. Self-repair is the main recovery path now, so
-      // it gets one real retry. Still bounded, and still capped at 3 by the settings parser.
-      /**
-       * Output-token ceiling for the main generation call.
-       *
-       * 8192 was the hard-coded value, and it is what caps how much file a model can emit in one
-       * call - a moderately sized HTML page does not fit, so the write arrives truncated. Current
-       * Claude models accept up to 128K here and the OpenAI-compatible path passes the number
-       * straight through, so 8192 was leaving most of the budget unused. Raised to a value that
-       * fits a real file while staying well inside what local runtimes handle; AGENT_MAX_OUTPUT_TOKENS
-       * (or the settings page) moves it either way.
-       */
-      maxOutputTokens: 16384,
-      selfRepairMaxAttempts: 2,
       enableAutoSkillSelection: this.enableAutoSkillSelection,
       autoSkillScoreThreshold: this.autoSkillScoreThreshold,
       autoSkillMarginThreshold: this.autoSkillMarginThreshold,
       autoSkillMinInputLength: this.autoSkillMinInputLength,
       autoSkillMinOverlap: this.autoSkillMinOverlap,
-      skillBehavior: "automatic",
-      autoSkillFallbackNone: true,
-      enabledSkillAllowlist: [],
-      enabledOptionalTools: [],
-      // Provider Settings (NEW)
-      providerErrorRetryPolicy: "auto",
-      providerErrorMaxRetries: 3,
-      providerErrorRetryBackoffMs: 1000,
-      providerErrorRetryBackoffMultiplier: 2,
-      providerCompressionThreshold: 80,
-      providerAutoCompressOnError: true,
-      providerCompressionMinChars: 50000,
-      providerCredentialRotationStrategy: "auto",
-      providerMaxErrorsBeforeRotation: 5,
-      providerFailoverEnabled: true,
-      providerFailoverStrategy: "intelligent",
-      providerMaxErrorsPerProvider: 5,
-      providerErrorResetWindowMs: 5 * 60 * 1000,
-      providerLogClassifications: false,
-      providerLogRetries: true,
-      providerLogFailovers: true,
-      providerDebugMode: false,
-      anthropicTimeoutMs: 30000,
-      anthropicMaxRetries: 3,
-      anthropicExtendedThinkingEnabled: false,
-      anthropicStreamingEnabled: true,
-      geminiTimeoutMs: 30000,
-      geminiMaxRetries: 3,
-      geminiSafetyThreshold: "BLOCK_NONE",
-      bedrockTimeoutMs: 30000,
-      bedrockMaxRetries: 3,
-      bedrockRegion: "us-east-1",
-      browserReuseSession: true,
-      browserHeadless: true,
-      browserViewportWidth: 1440,
-      browserViewportHeight: 1024,
-      browserExecutablePath: "",
-      browserUserAgent: "",
-      browserScreenshotFormat: "jpeg",
-      browserScreenshotQuality: 85,
-      browserDisableImages: false,
-      browserBlockResources: "tracking",
-      browserHideAutomation: true,
-      browserCookieDetection: false,
-      browserProxyUrl: "",
-      maxToolResultChars: 20000,
-      maxToolResultFieldChars: 10000,
-      toolResultPreviewChars: 3000,
-      codingMaxToolResultChars: 60000,
-      codingMaxToolResultFieldChars: 30000,
-      maxContextChars: 120000,
-      codingMaxContextChars: 200000,
-      codingMaxContextMessages: 400,
-      codingMaxContextMessageChars: 40000,
-      codingPruneToolOutputs: true,
-      codingPruneProtectChars: 160000,
-      filesystemReadDefaultLines: 4000,
-      filesystemReadMaxBytes: 1048576,
-      filesystemReadMaxLineChars: 4000,
-      codingFilesystemReadDefaultLines: 8000,
-      codingFilesystemReadMaxBytes: 2097152,
-      filesystemGlobMaxResults: 2000,
-      filesystemGrepMaxResults: 1500,
-      // Small local models reliably drop the "content" argument when asked to emit a large
-      // multi-line file body as a native JSON tool-call (they have to correctly escape quotes/
-      // newlines for the whole file inline) - see AGENT_NATIVE_TOOLS_ENABLED / Settings ->
-      // Agent -> Tool-Calling. Only ever narrows what the provider already supports (an AND,
-      // not an override) - turning this off can't make a backend do native calls it can't.
-      enableNativeTools: true,
-    };
-
-    try {
-      const rows = await this.db.getAllSettings();
-      const map = new Map(rows.map((row) => [row.key, row.value]));
-      const get = (key: string): string | undefined => {
-        const v = map.get(key);
-        return v === null || v === undefined || String(v).trim().length === 0 ? undefined : String(v);
-      };
-
-      const result: any = {
-        maxIterations: this.parseNumberSetting(get("AGENT_MAX_ITERATIONS"), defaults.maxIterations, 1, 200),
-        timeoutMs: this.parseNumberSetting(get("AGENT_TIMEOUT_MS"), defaults.timeoutMs, 5000, 3_600_000),
-        shellToolTimeoutMs: this.parseNumberSetting(get("AGENT_TOOL_TIMEOUT_SHELL_MS"), defaults.shellToolTimeoutMs, 1000, 3_600_000),
-        httpToolTimeoutMs: this.parseNumberSetting(get("AGENT_TOOL_TIMEOUT_HTTP_MS"), defaults.httpToolTimeoutMs, 1000, 3_600_000),
-        browserToolTimeoutMs: this.parseNumberSetting(get("AGENT_TOOL_TIMEOUT_BROWSER_MS"), defaults.browserToolTimeoutMs, 1000, 3_600_000),
-        gitToolTimeoutMs: this.parseNumberSetting(get("AGENT_TOOL_TIMEOUT_GIT_MS"), defaults.gitToolTimeoutMs, 1000, 3_600_000),
-        qualityPassTimeoutMs: this.parseNumberSetting(get("AGENT_QUALITY_PASS_TIMEOUT_MS"), defaults.qualityPassTimeoutMs, 5000, 600_000),
-        enableAutoMemory: this.parseBooleanSetting(get("AGENT_AUTO_MEMORY"), defaults.enableAutoMemory),
-        enableReflection: this.parseBooleanSetting(get("AGENT_ENABLE_REFLECTION"), defaults.enableReflection),
-        reflectionMaxRetries: this.parseNumberSetting(get("AGENT_REFLECTION_MAX_RETRIES"), defaults.reflectionMaxRetries, 0, 3),
-        reflectionStoreMemory: this.parseBooleanSetting(get("AGENT_REFLECTION_STORE_MEMORY"), defaults.reflectionStoreMemory),
-        reflectionMetaReview: this.parseBooleanSetting(get("AGENT_REFLECTION_META_REVIEW"), defaults.reflectionMetaReview),
-        reflectionPostIteration: this.parseBooleanSetting(get("AGENT_REFLECTION_POST_ITERATION"), defaults.reflectionPostIteration),
-        reflectionPostIterationMinQuality: (get("AGENT_REFLECTION_POST_ITERATION_MIN_QUALITY") ?? defaults.reflectionPostIterationMinQuality) as "poor" | "adequate" | "good" | "excellent",
-        costBudgetUsd: this.parseFloatSetting(get("AGENT_COST_BUDGET_USD"), defaults.costBudgetUsd, 0, 1000),
-        costGovernorStop: this.parseBooleanSetting(get("AGENT_COST_GOVERNOR_STOP"), defaults.costGovernorStop),
-        autoDowngrade: this.parseBooleanSetting(get("AGENT_AUTO_DOWNGRADE"), defaults.autoDowngrade),
-        codingMaxIterations: this.parseNumberSetting(get("AGENT_CODING_MAX_ITERATIONS"), defaults.codingMaxIterations, 1, 300),
-        codingEnableReflection: this.parseBooleanSetting(get("AGENT_CODING_ENABLE_REFLECTION"), defaults.codingEnableReflection),
-        codingEnableVerify: this.parseBooleanSetting(get("AGENT_CODING_ENABLE_VERIFY"), defaults.codingEnableVerify),
-        lightweightMaxIterations: this.parseNumberSetting(get("AGENT_LIGHTWEIGHT_MAX_ITERATIONS"), defaults.lightweightMaxIterations, 1, 50),
-        chatbotMaxIterations: this.parseNumberSetting(get("AGENT_CHATBOT_MAX_ITERATIONS"), defaults.chatbotMaxIterations, 1, 50),
-        enableVerify: this.parseBooleanSetting(get("AGENT_ENABLE_VERIFY"), defaults.enableVerify),
-        verifyMaxFixAttempts: this.parseNumberSetting(get("AGENT_VERIFY_MAX_FIX_ATTEMPTS"), defaults.verifyMaxFixAttempts, 0, 3),
-        verifyDeriveConstraints: this.parseBooleanSetting(get("AGENT_VERIFY_DERIVE_CONSTRAINTS"), defaults.verifyDeriveConstraints),
-        checklistEnabled: this.parseBooleanSetting(get("AGENT_CHECKLIST_ENABLED"), defaults.checklistEnabled),
-        checklistMinComplexity: ((): "low" | "medium" | "high" => {
-          const raw = (get("AGENT_CHECKLIST_MIN_COMPLEXITY") ?? "").toLowerCase();
-          return raw === "low" || raw === "high" ? raw : defaults.checklistMinComplexity;
-        })(),
-        checklistMaxItemAttempts: this.parseNumberSetting(get("AGENT_CHECKLIST_MAX_ITEM_ATTEMPTS"), defaults.checklistMaxItemAttempts, 1, 5),
-        checklistSkippedPolicy: (get("AGENT_CHECKLIST_SKIPPED_POLICY") ?? "").toLowerCase() === "strict" ? "strict" : defaults.checklistSkippedPolicy,
-        runJournalEnabled: this.parseBooleanSetting(get("AGENT_RUN_JOURNAL_ENABLED"), defaults.runJournalEnabled),
-        enableVision: this.parseBooleanSetting(get("AGENT_ENABLE_VISION"), defaults.enableVision),
-        reasonerUseToolMinConfidence: this.parseFloatSetting(get("AGENT_REASONER_USE_TOOL_MIN_CONFIDENCE"), defaults.reasonerUseToolMinConfidence, 0, 1),
-        maxConsecutiveToolFailures: this.parseNumberSetting(get("AGENT_MAX_TOOL_FAILURES"), defaults.maxConsecutiveToolFailures, 1, 20),
-        maxRepeatedToolCall: this.parseNumberSetting(get("AGENT_MAX_REPEATED_TOOL_CALL"), defaults.maxRepeatedToolCall, 1, 20),
-        protocolErrorRecovery: this.parseBooleanSetting(get("AGENT_PROTOCOL_ERROR_RECOVERY"), defaults.protocolErrorRecovery),
-        staleReadLoopThreshold: this.parseNumberSetting(get("AGENT_STALE_READ_STREAK"), defaults.staleReadLoopThreshold, 2, 20),
-        selfRepairEnabled: this.parseBooleanSetting(get("AGENT_SELF_REPAIR"), defaults.selfRepairEnabled),
-        // Optional tighter ceiling for local runtimes (LM Studio / Ollama): reasoning and answer
-        // share it, so a small model stuck in a think-loop burns the whole budget before acting.
-        // Default equals the general limit (= no effect): a low value starves the answer after
-        // long reasoning and cuts tool calls off mid-JSON (llama-server answers 500). 0 = off;
-        // an explicit AGENT_MAX_OUTPUT_TOKENS always wins.
-        maxOutputTokens: this.parseNumberSetting(
-          get("AGENT_MAX_OUTPUT_TOKENS"),
-          (this.provider.name === "lmstudio" || this.provider.name === "ollama")
-            ? (() => {
-                const cap = this.parseNumberSetting(get("AGENT_LOCAL_MAX_OUTPUT_TOKENS"), 16384, 0, 128000);
-                return cap > 0 ? Math.min(defaults.maxOutputTokens, Math.max(512, cap)) : defaults.maxOutputTokens;
-              })()
-            : defaults.maxOutputTokens,
-          512,
-          128000
-        ),
-        selfRepairMaxAttempts: this.parseNumberSetting(get("AGENT_SELF_REPAIR_MAX_ATTEMPTS"), defaults.selfRepairMaxAttempts, 0, 3),
-        enableAutoSkillSelection: this.parseBooleanSetting(get("AGENT_AUTO_SKILL_SELECTION"), defaults.enableAutoSkillSelection),
-        autoSkillScoreThreshold: this.parseFloatSetting(get("AGENT_AUTO_SKILL_THRESHOLD"), defaults.autoSkillScoreThreshold, 0, 1),
-        autoSkillMarginThreshold: this.parseFloatSetting(get("AGENT_AUTO_SKILL_MARGIN"), defaults.autoSkillMarginThreshold, 0, 1),
-        autoSkillMinInputLength: this.parseNumberSetting(get("AGENT_AUTO_SKILL_MIN_INPUT_LEN"), defaults.autoSkillMinInputLength, 1, 2000),
-        autoSkillMinOverlap: this.parseNumberSetting(get("AGENT_AUTO_SKILL_MIN_OVERLAP"), defaults.autoSkillMinOverlap, 0, 20),
-        skillBehavior: this.parseSkillBehavior(get("AGENT_SKILL_BEHAVIOR"), defaults.skillBehavior),
-        autoSkillFallbackNone: this.parseBooleanSetting(get("AGENT_AUTO_SKILL_FALLBACK_NONE"), defaults.autoSkillFallbackNone),
-        enabledSkillAllowlist: this.parseSlugListSetting(get("ENABLED_SKILLS")),
-        enabledOptionalTools: this.parseSlugListSetting(get("ENABLED_OPTIONAL_TOOLS")),
-        alwaysLoadSkills: this.parseSlugListSetting(get("ALWAYS_LOAD_SKILLS")),
-        // Provider Settings (NEW)
-        providerErrorRetryPolicy: (get("AGENT_PROVIDER_ERROR_RETRY_POLICY") ?? defaults.providerErrorRetryPolicy) as any,
-        providerErrorMaxRetries: this.parseNumberSetting(get("AGENT_PROVIDER_ERROR_MAX_RETRIES"), defaults.providerErrorMaxRetries, 1, 10),
-        providerErrorRetryBackoffMs: this.parseNumberSetting(get("AGENT_PROVIDER_ERROR_RETRY_BACKOFF_MS"), defaults.providerErrorRetryBackoffMs, 100, 30000),
-        providerErrorRetryBackoffMultiplier: this.parseFloatSetting(get("AGENT_PROVIDER_ERROR_RETRY_BACKOFF_MULTIPLIER"), defaults.providerErrorRetryBackoffMultiplier, 1, 5),
-        providerCompressionThreshold: this.parseNumberSetting(get("AGENT_PROVIDER_COMPRESSION_THRESHOLD"), defaults.providerCompressionThreshold, 50, 99),
-        providerAutoCompressOnError: this.parseBooleanSetting(get("AGENT_PROVIDER_AUTO_COMPRESS_ON_ERROR"), defaults.providerAutoCompressOnError),
-        providerCompressionMinChars: this.parseNumberSetting(get("AGENT_PROVIDER_COMPRESSION_MIN_CHARS"), defaults.providerCompressionMinChars, 1000, 1000000),
-        providerCredentialRotationStrategy: (get("AGENT_PROVIDER_CREDENTIAL_ROTATION_STRATEGY") ?? defaults.providerCredentialRotationStrategy) as any,
-        providerMaxErrorsBeforeRotation: this.parseNumberSetting(get("AGENT_PROVIDER_MAX_ERRORS_BEFORE_ROTATION"), defaults.providerMaxErrorsBeforeRotation, 1, 100),
-        providerFailoverEnabled: this.parseBooleanSetting(get("AGENT_PROVIDER_FAILOVER_ENABLED"), defaults.providerFailoverEnabled),
-        providerFailoverStrategy: (get("AGENT_PROVIDER_FAILOVER_STRATEGY") ?? defaults.providerFailoverStrategy) as any,
-        providerMaxErrorsPerProvider: this.parseNumberSetting(get("AGENT_PROVIDER_MAX_ERRORS_PER_PROVIDER"), defaults.providerMaxErrorsPerProvider, 1, 100),
-        providerErrorResetWindowMs: this.parseNumberSetting(get("AGENT_PROVIDER_ERROR_RESET_WINDOW_MS"), defaults.providerErrorResetWindowMs, 60000, 3600000),
-        providerLogClassifications: this.parseBooleanSetting(get("AGENT_PROVIDER_LOG_CLASSIFICATIONS"), defaults.providerLogClassifications),
-        providerLogRetries: this.parseBooleanSetting(get("AGENT_PROVIDER_LOG_RETRIES"), defaults.providerLogRetries),
-        providerLogFailovers: this.parseBooleanSetting(get("AGENT_PROVIDER_LOG_FAILOVERS"), defaults.providerLogFailovers),
-        providerDebugMode: this.parseBooleanSetting(get("AGENT_PROVIDER_DEBUG_MODE"), defaults.providerDebugMode),
-        anthropicTimeoutMs: this.parseNumberSetting(get("AGENT_ANTHROPIC_TIMEOUT_MS"), defaults.anthropicTimeoutMs, 5000, 600000),
-        anthropicMaxRetries: this.parseNumberSetting(get("AGENT_ANTHROPIC_MAX_RETRIES"), defaults.anthropicMaxRetries, 0, 10),
-        anthropicExtendedThinkingEnabled: this.parseBooleanSetting(get("AGENT_ANTHROPIC_EXTENDED_THINKING"), defaults.anthropicExtendedThinkingEnabled),
-        anthropicStreamingEnabled: this.parseBooleanSetting(get("AGENT_ANTHROPIC_STREAMING"), defaults.anthropicStreamingEnabled),
-        geminiTimeoutMs: this.parseNumberSetting(get("AGENT_GEMINI_TIMEOUT_MS"), defaults.geminiTimeoutMs, 5000, 600000),
-        geminiMaxRetries: this.parseNumberSetting(get("AGENT_GEMINI_MAX_RETRIES"), defaults.geminiMaxRetries, 0, 10),
-        geminiSafetyThreshold: (get("AGENT_GEMINI_SAFETY_THRESHOLD") ?? defaults.geminiSafetyThreshold) as any,
-        bedrockTimeoutMs: this.parseNumberSetting(get("AGENT_BEDROCK_TIMEOUT_MS"), defaults.bedrockTimeoutMs, 5000, 600000),
-        bedrockMaxRetries: this.parseNumberSetting(get("AGENT_BEDROCK_MAX_RETRIES"), defaults.bedrockMaxRetries, 0, 10),
-        bedrockRegion: (get("AGENT_BEDROCK_REGION") ?? defaults.bedrockRegion) as any,
-        browserReuseSession: this.parseBooleanSetting(get("BROWSER_REUSE_SESSION"), defaults.browserReuseSession),
-        browserHeadless: this.parseBooleanSetting(get("BROWSER_HEADLESS_MODE"), defaults.browserHeadless),
-        browserViewportWidth: this.parseNumberSetting(get("BROWSER_VIEWPORT_WIDTH"), defaults.browserViewportWidth, 320, 3840),
-        browserViewportHeight: this.parseNumberSetting(get("BROWSER_VIEWPORT_HEIGHT"), defaults.browserViewportHeight, 240, 2160),
-        browserExecutablePath: get("BROWSER_CUSTOM_EXECUTABLE_PATH") ?? defaults.browserExecutablePath,
-        browserUserAgent: get("BROWSER_USER_AGENT") ?? defaults.browserUserAgent,
-        browserScreenshotFormat: (get("BROWSER_SCREENSHOT_FORMAT") ?? defaults.browserScreenshotFormat) as "jpeg" | "png" | "webp",
-        browserScreenshotQuality: this.parseNumberSetting(get("BROWSER_SCREENSHOT_QUALITY"), defaults.browserScreenshotQuality, 1, 100),
-        browserDisableImages: this.parseBooleanSetting(get("BROWSER_DISABLE_IMAGES"), defaults.browserDisableImages),
-        browserBlockResources: (get("BROWSER_BLOCK_RESOURCES") ?? defaults.browserBlockResources) as "none" | "tracking" | "ads" | "all",
-        browserHideAutomation: this.parseBooleanSetting(get("BROWSER_DISABLE_AUTOMATION"), defaults.browserHideAutomation),
-        browserCookieDetection: this.parseBooleanSetting(get("BROWSER_COOKIE_DETECTION"), defaults.browserCookieDetection),
-        browserProxyUrl: get("BROWSER_PROXY_URL") ?? defaults.browserProxyUrl,
-        maxToolResultChars: this.parseNumberSetting(get("AGENT_MAX_TOOL_RESULT_CHARS"), defaults.maxToolResultChars, 2000, 300000),
-        maxToolResultFieldChars: this.parseNumberSetting(get("AGENT_MAX_TOOL_FIELD_CHARS"), defaults.maxToolResultFieldChars, 500, 200000),
-        toolResultPreviewChars: this.parseNumberSetting(get("AGENT_TOOL_RESULT_PREVIEW_CHARS"), defaults.toolResultPreviewChars, 200, 20000),
-        codingMaxToolResultChars: this.parseNumberSetting(get("AGENT_CODING_MAX_TOOL_RESULT_CHARS"), defaults.codingMaxToolResultChars, 2000, 500000),
-        codingMaxToolResultFieldChars: this.parseNumberSetting(get("AGENT_CODING_MAX_TOOL_FIELD_CHARS"), defaults.codingMaxToolResultFieldChars, 500, 400000),
-        maxContextChars: this.parseNumberSetting(get("AGENT_MAX_CONTEXT_CHARS"), defaults.maxContextChars, 2000, 1000000),
-        codingMaxContextChars: this.parseNumberSetting(get("AGENT_CODING_MAX_CONTEXT_CHARS"), defaults.codingMaxContextChars, 2000, 2000000),
-        codingMaxContextMessages: this.parseNumberSetting(get("AGENT_CODING_MAX_CONTEXT_MESSAGES"), defaults.codingMaxContextMessages, 10, 5000),
-        codingMaxContextMessageChars: this.parseNumberSetting(get("AGENT_CODING_MAX_CONTEXT_MESSAGE_CHARS"), defaults.codingMaxContextMessageChars, 1000, 1000000),
-        codingPruneToolOutputs: this.parseBooleanSetting(get("AGENT_CODING_PRUNE_TOOL_OUTPUTS"), defaults.codingPruneToolOutputs),
-        codingPruneProtectChars: this.parseNumberSetting(get("AGENT_CODING_PRUNE_PROTECT_CHARS"), defaults.codingPruneProtectChars, 10000, 2000000),
-        filesystemReadDefaultLines: this.parseNumberSetting(get("AGENT_FS_READ_DEFAULT_LINES"), defaults.filesystemReadDefaultLines, 50, 100000),
-        filesystemReadMaxBytes: this.parseNumberSetting(get("AGENT_FS_READ_MAX_BYTES"), defaults.filesystemReadMaxBytes, 4096, 10485760),
-        filesystemReadMaxLineChars: this.parseNumberSetting(get("AGENT_FS_READ_MAX_LINE_CHARS"), defaults.filesystemReadMaxLineChars, 200, 50000),
-        codingFilesystemReadDefaultLines: this.parseNumberSetting(get("AGENT_CODING_FS_READ_DEFAULT_LINES"), defaults.codingFilesystemReadDefaultLines, 50, 200000),
-        codingFilesystemReadMaxBytes: this.parseNumberSetting(get("AGENT_CODING_FS_READ_MAX_BYTES"), defaults.codingFilesystemReadMaxBytes, 4096, 20971520),
-        filesystemGlobMaxResults: this.parseNumberSetting(get("AGENT_FS_GLOB_MAX_RESULTS"), defaults.filesystemGlobMaxResults, 10, 20000),
-        filesystemGrepMaxResults: this.parseNumberSetting(get("AGENT_FS_GREP_MAX_RESULTS"), defaults.filesystemGrepMaxResults, 10, 20000),
-        enableNativeTools: this.parseBooleanSetting(get("AGENT_NATIVE_TOOLS_ENABLED"), defaults.enableNativeTools),
-      };
-      return result;
-    } catch {
-      return defaults;
-    }
+    });
   }
 
-  /**
-   * agentMode:"plan" implementation - creates a structured plan via the Planner and
-   * returns it as the full response, persisting both turns to conversation history like
-   * a normal run would, but never entering the tool-execution loop. This is the
-   * whole-turn version of the standalone "plan" tool (plan-tool.ts); both share
-   * formatPlanAsMarkdown so a plan reads the same regardless of which path produced it.
-   */
-  private async compressImageBuffer(buffer: Buffer, maxSizeBytes: number = 150000): Promise<Buffer> {
-    // Enforce conservative 150KB limit for LLM providers (actual limit is 200KB but stay safe)
-    let result = buffer;
-
-    // Try to use sharp library if available for real compression
-    try {
-      // @ts-expect-error sharp is an optional dependency
-      const sharp = (await import("sharp")).default;
-      if (sharp) {
-        // Compress with progressive quality reduction if needed
-        result = await sharp(buffer)
-          .jpeg({ quality: 80 })
-          .toBuffer();
-
-        // If still too large, reduce quality further
-        if (result.length > maxSizeBytes) {
-          result = await sharp(buffer)
-            .jpeg({ quality: 60 })
-            .toBuffer();
-        }
-
-        // Last resort: ultra-low quality
-        if (result.length > maxSizeBytes) {
-          result = await sharp(buffer)
-            .jpeg({ quality: 40 })
-            .toBuffer();
-        }
-
-        const ratio = ((1 - result.length / buffer.length) * 100).toFixed(1);
-        this.logger.info("Image compressed with sharp", {
-          originalSize: buffer.length,
-          compressedSize: result.length,
-          compressionRatio: `${ratio}%`,
-          exceedsLimit: result.length > maxSizeBytes,
-        });
-
-        return result;
-      }
-    } catch (sharpError) {
-      // Sharp not available, fallback to simple size check
-      this.logger.debug("Sharp library not available for image compression", {
-        error: sharpError instanceof Error ? sharpError.message : String(sharpError),
-      });
-    }
-
-    // Fallback: Log if image exceeds limit
-    if (buffer.length > maxSizeBytes) {
-      this.logger.warn("Image exceeds LLM provider size limit", {
-        size: Math.round(buffer.length / 1024),
-        limit: Math.round(maxSizeBytes / 1024),
-        recommendation: "Install sharp library for compression: npm install sharp",
-      });
-    }
-
-    return result;
-  }
-
+  /** Public API kept on the Agent; attachment/image handling lives in media/attachments.ts. */
   async createImageMessage(imageBuffer: Buffer, mimeType: string = "image/png", description: string = ""): Promise<LLMMessage> {
-    const buffer = await this.compressImageBuffer(imageBuffer);
-    const base64Url = `data:${mimeType};base64,${buffer.toString("base64")}`;
-
-    const imageContent: LLMContent[] = [
-      { type: "image_data", image_data: { url: base64Url, mime_type: mimeType } },
-    ];
-
-    if (description) {
-      imageContent.push({ type: "text", text: description });
-    }
-
-    return {
-      role: "user",
-      content: imageContent,
-      metadata: { source: "image_attachment" },
-    };
+    return this.attachments.createImageMessage(imageBuffer, mimeType, description);
   }
 
   async createImageUrlMessage(imageUrl: string, description: string = ""): Promise<LLMMessage> {
-    const imageContent: LLMContent[] = [
-      { type: "image_url", image_url: { url: imageUrl, detail: "auto" } },
-    ];
-
-    if (description) {
-      imageContent.push({ type: "text", text: description });
-    }
-
-    return {
-      role: "user",
-      content: imageContent,
-      metadata: { source: "image_url" },
-    };
-  }
-
-  private isImageAttachment(attachment: AgentRunAttachment): boolean {
-    if (attachment.mimeType) return attachment.mimeType.startsWith("image/");
-    const name = attachment.name || attachment.path || attachment.url || "";
-    return /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
-  }
-
-  private isVideoAttachment(attachment: AgentRunAttachment): boolean {
-    if (attachment.mimeType) return attachment.mimeType.startsWith("video/");
-    const name = attachment.name || attachment.path || attachment.url || "";
-    return /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(name);
-  }
-
-  /**
-   * Reads video attachments from disk and runs them through the ffmpeg/whisper pipeline
-   * (see media/video-processing.ts): an audio transcript plus a handful of sampled frames,
-   * NOT the whole clip. Returns both a text block (transcript + frame timestamps, so the
-   * model knows what order the frames come in) and the frame images as LLMContent blocks,
-   * so it plugs into buildUserTurnContent the same way buildAttachmentImageContent does.
-   */
-  private async buildAttachmentVideoContent(attachments: AgentRunAttachment[]): Promise<{ text: string; frameBlocks: LLMContent[] }> {
-    const videoAttachments = attachments.filter((att) => this.isVideoAttachment(att));
-    if (videoAttachments.length === 0) return { text: "", frameBlocks: [] };
-
-    const workspaceRoot = resolve(SHARED_WORKSPACE_ROOT);
-    let text = "";
-    const frameBlocks: LLMContent[] = [];
-
-    for (const attachment of videoAttachments) {
-      try {
-        let buffer: Buffer | undefined;
-        if (attachment.path) {
-          const absolutePath = resolve(workspaceRoot, attachment.path);
-          if (absolutePath !== workspaceRoot && !absolutePath.startsWith(workspaceRoot + sep)) {
-            this.logger.warn("Skipped video attachment outside shared workspace", { path: attachment.path });
-            continue;
-          }
-          if (existsSync(absolutePath)) {
-            buffer = readFileSync(absolutePath);
-          } else {
-            this.logger.warn("Video attachment file not found", { path: attachment.path, absolutePath });
-          }
-        } else if (attachment.url) {
-          const response = await fetch(attachment.url);
-          if (response.ok) buffer = Buffer.from(await response.arrayBuffer());
-        }
-        if (!buffer) continue;
-
-        const analysis = await analyzeVideo(this.db, this.logger, buffer);
-        if (!analysis) {
-          text += `\n\n[Video "${attachment.name}" konnte nicht analysiert werden (ffmpeg nicht verfuegbar oder Datei zu gross).]`;
-          continue;
-        }
-
-        const durationLabel = `${Math.round(analysis.durationSec)}s${analysis.truncated ? ", nur die ersten 180s ausgewertet" : ""}`;
-        text += `\n\n[Video "${attachment.name}", ${durationLabel}]`;
-        text += analysis.transcript
-          ? `\nTranskript: ${analysis.transcript}`
-          : `\nTranskript: (keine Sprache erkannt)`;
-        if (analysis.frames.length > 0) {
-          text += `\nEs folgen ${analysis.frames.length} Einzelbilder aus dem Video, zeitlich sortiert (Sekunde ${analysis.frames.map((f) => Math.round(f.timestampSec)).join(", ")}).`;
-        }
-
-        for (const frame of analysis.frames) {
-          const compressed = await this.compressImageBuffer(frame.buffer);
-          frameBlocks.push({
-            type: "image_url",
-            image_url: { url: `data:image/jpeg;base64,${compressed.toString("base64")}`, detail: "high" },
-          });
-        }
-      } catch (error) {
-        this.logger.warn("Failed to process video attachment", {
-          name: attachment.name,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-
-    return { text, frameBlocks };
-  }
-
-  /**
-   * Reads image attachments from disk/URL and converts them into LLMContent image
-   * blocks so they actually reach the vision model, instead of only being recorded
-   * as UI display metadata (which the model never sees).
-   */
-  private async buildAttachmentImageContent(attachments: AgentRunAttachment[]): Promise<LLMContent[]> {
-    const imageBlocks: LLMContent[] = [];
-    const workspaceRoot = resolve(SHARED_WORKSPACE_ROOT);
-
-    for (const attachment of attachments) {
-      if (!this.isImageAttachment(attachment)) continue;
-
-      try {
-        let buffer: Buffer | undefined;
-
-        if (attachment.path) {
-          const absolutePath = resolve(workspaceRoot, attachment.path);
-          if (absolutePath !== workspaceRoot && !absolutePath.startsWith(workspaceRoot + sep)) {
-            this.logger.warn("Skipped image attachment outside shared workspace", { path: attachment.path });
-            continue;
-          }
-          if (existsSync(absolutePath)) {
-            buffer = readFileSync(absolutePath);
-          } else {
-            this.logger.warn("Image attachment file not found", { path: attachment.path, absolutePath });
-          }
-        } else if (attachment.url) {
-          const response = await fetch(attachment.url);
-          if (response.ok) {
-            buffer = Buffer.from(await response.arrayBuffer());
-          } else {
-            this.logger.warn("Failed to fetch image attachment", { url: attachment.url, status: response.status });
-          }
-        }
-
-        if (!buffer) continue;
-
-        buffer = await this.compressImageBuffer(buffer);
-        const base64 = buffer.toString("base64");
-        imageBlocks.push({
-          type: "image_url",
-          image_url: { url: `data:image/jpeg;base64,${base64}`, detail: "high" },
-        });
-      } catch (error) {
-        this.logger.warn("Failed to process image attachment", {
-          name: attachment.name,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-
-    return imageBlocks;
-  }
-
-  /**
-   * Builds the user turn's LLM content: plain text when there are no image attachments
-   * (unchanged behavior), or a text+image LLMContent[] array when there are - so the
-   * vision model actually receives the image instead of just a text mention of it.
-   */
-  private async buildUserTurnContent(text: string, attachments: AgentRunAttachment[] | undefined): Promise<string | LLMContent[]> {
-    if (!attachments?.length) return text;
-    const [imageBlocks, videoResult, attachmentText] = await Promise.all([
-      this.buildAttachmentImageContent(attachments),
-      this.buildAttachmentVideoContent(attachments),
-      this.buildAttachmentTextContent(attachments),
-    ]);
-    const combinedText = `${text}${attachmentText}${videoResult.text}`;
-    const allImageBlocks = [...imageBlocks, ...videoResult.frameBlocks];
-    if (allImageBlocks.length === 0) return combinedText;
-    return [{ type: "text", text: combinedText }, ...allImageBlocks];
-  }
-
-  private isPdfAttachment(attachment: AgentRunAttachment): boolean {
-    if (attachment.mimeType === "application/pdf") return true;
-    const name = attachment.name || attachment.path || attachment.url || "";
-    return /\.pdf$/i.test(name);
-  }
-
-  /** Text-like formats whose content is small/reliable enough to inline directly into the
-   *  prompt (txt, html, css, json, csv, code, config, ...), rather than making the model
-   *  reach for the filesystem tool just to see what it was sent. */
-  private isTextAttachment(attachment: AgentRunAttachment): boolean {
-    if (this.isImageAttachment(attachment) || this.isPdfAttachment(attachment)) return false;
-    if (attachment.mimeType) {
-      if (attachment.mimeType.startsWith("text/")) return true;
-      if (/^application\/(json|ld\+json|xml|x-yaml|yaml|javascript|x-sh|toml|csv)/i.test(attachment.mimeType)) return true;
-    }
-    const name = attachment.name || attachment.path || attachment.url || "";
-    return /\.(txt|md|markdown|rst|html?|css|scss|less|json|jsonc|csv|tsv|xml|ya?ml|js|mjs|cjs|jsx|ts|tsx|log|ini|toml|conf|cfg|env|sh|bash|py|java|c|cpp|h|hpp|go|rs|rb|php|sql|graphql|vue|svelte)$/i.test(name);
-  }
-
-  /** Extracts plain text from a PDF buffer via pdf-parse - dynamically imported and
-   *  best-effort, same optional-dependency pattern as sharp in compressImageBuffer: if the
-   *  package or a particular PDF fails to parse, the attachment is simply skipped rather
-   *  than failing the whole turn. */
-  private async extractPdfText(buffer: Buffer): Promise<string | undefined> {
-    try {
-      // Importing "pdf-parse" itself (rather than its lib/ entry point) triggers a debug
-      // code path in the package's index.js that tries to read a bundled sample PDF from
-      // its own test/ directory and throws ENOENT when that isn't present in the installed
-      // tree - a known pdf-parse@1.x quirk. lib/pdf-parse.js is the actual implementation
-      // without that wrapper.
-      // @ts-expect-error pdf-parse ships no bundled type declarations
-      const pdfParse = (await import("pdf-parse/lib/pdf-parse.js")).default;
-      const result = await pdfParse(buffer);
-      return result?.text;
-    } catch (error) {
-      this.logger.warn("Failed to extract PDF text", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return undefined;
-    }
-  }
-
-  /**
-   * Reads non-image attachments (PDF, txt, html, css, json, csv, code, ...) and returns
-   * their content as a text block to append to the prompt, so the model has it directly
-   * instead of needing to guess a tool call to go find and open the file. Bounded per-file
-   * and in total so a large or many attachments can't blow out the context window; anything
-   * cut off tells the model where to read the rest with the filesystem tool.
-   */
-  private async buildAttachmentTextContent(attachments: AgentRunAttachment[]): Promise<string> {
-    const MAX_CHARS_PER_FILE = 20000;
-    const MAX_TOTAL_CHARS = 60000;
-    const workspaceRoot = resolve(SHARED_WORKSPACE_ROOT);
-    let totalChars = 0;
-    const parts: string[] = [];
-
-    for (const attachment of attachments) {
-      const isPdf = this.isPdfAttachment(attachment);
-      const isText = this.isTextAttachment(attachment);
-      if (!isPdf && !isText) continue;
-      if (!attachment.path) continue;
-      if (totalChars >= MAX_TOTAL_CHARS) break;
-
-      try {
-        const absolutePath = resolve(workspaceRoot, attachment.path);
-        if (absolutePath !== workspaceRoot && !absolutePath.startsWith(workspaceRoot + sep)) {
-          this.logger.warn("Skipped attachment outside shared workspace", { path: attachment.path });
-          continue;
-        }
-        if (!existsSync(absolutePath)) {
-          this.logger.warn("Attachment file not found", { path: attachment.path, absolutePath });
-          continue;
-        }
-
-        const text = isPdf
-          ? await this.extractPdfText(readFileSync(absolutePath))
-          : readFileSync(absolutePath, "utf-8");
-        if (!text || text.trim().length === 0) continue;
-
-        let clipped = text;
-        let truncated = false;
-        if (clipped.length > MAX_CHARS_PER_FILE) {
-          clipped = clipped.slice(0, MAX_CHARS_PER_FILE);
-          truncated = true;
-        }
-        if (totalChars + clipped.length > MAX_TOTAL_CHARS) {
-          clipped = clipped.slice(0, Math.max(0, MAX_TOTAL_CHARS - totalChars));
-          truncated = true;
-        }
-        if (clipped.length === 0) break;
-        totalChars += clipped.length;
-
-        let block = `\n\n--- Attached ${isPdf ? "PDF" : "file"}: ${attachment.name} (shared-workspace/${attachment.path}) ---\n${clipped}`;
-        if (truncated) {
-          block += `\n[... truncated - use the filesystem tool (read action) to read the rest at shared-workspace/${attachment.path} ...]`;
-        }
-        parts.push(block);
-      } catch (error) {
-        this.logger.warn("Failed to read text/PDF attachment", {
-          name: attachment.name,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-
-    return parts.join("");
+    return this.attachments.createImageUrlMessage(imageUrl, description);
   }
 
   private async executePreFlightTools(userInput: string, options: AgentRunOptions): Promise<void> {
@@ -5264,7 +1095,7 @@ export class Agent {
         buffer = readFileSync(target);
       }
       if (!buffer?.length) return;
-      buffer = await this.compressImageBuffer(buffer);
+      buffer = await this.attachments.compressImageBuffer(buffer);
       if (buffer.length > 150000) {
         this.logger.warn("Tool display image too large for vision after compression", { toolName, size: buffer.length });
         return;
@@ -5415,7 +1246,7 @@ export class Agent {
     if (!buffer) return;
 
     // Compress image for efficiency (WebP is already compressed)
-    buffer = await this.compressImageBuffer(buffer);
+    buffer = await this.attachments.compressImageBuffer(buffer);
 
     // Enforce strict LLM provider limit (200KB is the actual limit, not Database limit)
     const MAX_IMAGE_SIZE = 150000; // 150KB - be conservative to stay under 200KB limit
@@ -5533,7 +1364,7 @@ export class Agent {
     }
     const userMessage: LLMMessage = {
       role: "user",
-      content: await this.buildUserTurnContent(userInput, options.attachments),
+      content: await this.attachments.buildUserTurnContent(userInput, options.attachments),
       metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
     };
     await this.conversation.addMessage(userMessage);
@@ -5594,7 +1425,7 @@ export class Agent {
     }
     const userMessage: LLMMessage = {
       role: "user",
-      content: await this.buildUserTurnContent(userInput, options.attachments),
+      content: await this.attachments.buildUserTurnContent(userInput, options.attachments),
       metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
     };
     await this.conversation.addMessage(userMessage);
@@ -5862,6 +1693,8 @@ export class Agent {
         inputKeys: Object.keys(c.input),
         callId: callIds[index],
       })),
+      // Bounded copy of each call's input (url, path, command, ...) for live UI rows.
+      inputs: toolCalls.map((c) => compactToolInput(c.input)),
     });
 
     // Build execution plan respecting dependencies
@@ -6116,6 +1949,25 @@ export class Agent {
         }
 
         validCalls.push({ id: callId, toolName: call.toolName, input: preflight.input });
+      }
+
+      // Calls rejected BEFORE execution (preflight, repeat guard, circuit breaker, hooks, ...)
+      // already had their tool_call event, but no tool_result ever followed - their UI chips
+      // spun forever. Close each of them with its rejection outcome.
+      const executedIds = new Set(validCalls.map((c) => c.id));
+      for (const call of batch) {
+        const callId = call.id ?? `${call.toolName}_${JSON.stringify(call.input)}`;
+        const rejected = resultMap.get(callId);
+        if (executedIds.has(callId) || !rejected) continue;
+        const summary = summarizeToolCall(call.toolName, call.input);
+        emit("tool_result", `${summary} — ${rejected.success ? "OK" : `Fehler: ${rejected.error ?? "unbekannt"}`}`, {
+          toolBatchId,
+          toolName: call.toolName,
+          summary,
+          callId,
+          success: rejected.success,
+          error: rejected.error,
+        });
       }
 
       const validationTime = Date.now() - batchValidationStart;
@@ -6470,6 +2322,9 @@ export class Agent {
           dataKeys: resultData ? Object.keys(resultData) : undefined,
           ...(typeof resultData?.["path"] === "string" ? { path: resultData["path"] } : {}),
           ...(typeof resultData?.["checkpointSha"] === "string" ? { checkpointSha: resultData["checkpointSha"] } : {}),
+          // Bounded primitive fields of the result (stdout tail, url, wiki note, ...) for the
+          // voice tool chips and the sidebar's Shell tab - never file contents or images.
+          details: compactToolResult(resultData),
         });
       }
 
@@ -6913,7 +2768,7 @@ export class Agent {
     // the same content array - see buildAttachmentVideoContent) attachment with "Bildanalyse"
     // enabled is a direct vision completion, not a task that needs skill selection, tool
     // docs, or planning - so none of that setup runs for it either.
-    if (options.visionOnly && (options.attachments ?? []).some((att) => this.isImageAttachment(att) || this.isVideoAttachment(att))) {
+    if (options.visionOnly && (options.attachments ?? []).some((att) => this.attachments.isImageAttachment(att) || this.attachments.isVideoAttachment(att))) {
       return await this.runVisionMode(userInput, options, emit, controls.maxOutputTokens);
     }
 
@@ -7105,8 +2960,8 @@ export class Agent {
       adjustedControls.filesystemReadMaxBytes = adjustedControls.codingFilesystemReadMaxBytes;
     }
 
-    const installedSkillManifests = (effectiveMode === "full" || isDateTimeQuery) ? this.loadSkillManifests() : [];
-    const { slugs: requestedSkillSlugs, stripped: effectiveInput } = this.extractRequestedSkillSlugs(userInput);
+    const installedSkillManifests = (effectiveMode === "full" || isDateTimeQuery) ? this.skillCatalog.loadSkillManifests() : [];
+    const { slugs: requestedSkillSlugs, stripped: effectiveInput } = this.skillCatalog.extractRequestedSkillSlugs(userInput);
 
     // Persist the user turn before any decision/reasoning events are emitted so
     // timeline ordering is stable in both live and persisted chat views.
@@ -7123,7 +2978,7 @@ export class Agent {
     }
     const userMessage: LLMMessage = {
       role: "user",
-      content: await this.buildUserTurnContent(effectiveInput, options.attachments),
+      content: await this.attachments.buildUserTurnContent(effectiveInput, options.attachments),
       metadata: Object.keys(userMetadata).length > 0 ? userMetadata : undefined,
     };
     await this.conversation.addMessage(userMessage, options.displayContent, options.persistUserTurn !== false);
@@ -7164,7 +3019,7 @@ export class Agent {
       : requestedSkills;
 
     const selectedSlugs = new Set(prioritizedRequestedSkillManifests.map((skill) => skill.slug));
-    const autoSkillSelection = this.selectAutoSkill(effectiveInput, allowlistCandidates, selectedSlugs, controls);
+    const autoSkillSelection = this.skillCatalog.selectAutoSkill(effectiveInput, allowlistCandidates, selectedSlugs, controls);
     const autoSkill = autoSkillSelection.selected;
 
     const alwaysLoadSkills = controls.alwaysLoadSkills
@@ -7209,7 +3064,7 @@ export class Agent {
       });
     }
 
-    const relatedSkillManifests = this.expandRelatedSkills(
+    const relatedSkillManifests = this.skillCatalog.expandRelatedSkills(
       activeSkillManifests,
       installedSkillManifests,
       enabledAllowlist
@@ -7219,7 +3074,7 @@ export class Agent {
       activeSkillManifests = [...activeSkillManifests, ...relatedSkillManifests];
     }
 
-    activeSkills = activeSkillManifests.map((skill) => this.loadSkillContent(skill));
+    activeSkills = activeSkillManifests.map((skill) => this.skillCatalog.loadSkillContent(skill));
     activeSkillSlugs = activeSkills.map((skill) => skill.slug);
     this.activeSkillSlugsForRun = new Set(activeSkillSlugs);
     workflowOrchestratorActive = activeSkillSlugs.includes("workflow-orchestrator");
@@ -7506,7 +3361,7 @@ export class Agent {
     // looping afterwards trying to satisfy tool-based steps that no longer apply. Skip
     // auto-derived checklist tracking for these turns; an explicitly caller-supplied plan
     // (usingExternalPlan) is left untouched since the user reviewed and approved it.
-    const currentTurnHasImageAttachments = (options.attachments ?? []).some((att) => this.isImageAttachment(att) || this.isVideoAttachment(att));
+    const currentTurnHasImageAttachments = (options.attachments ?? []).some((att) => this.attachments.isImageAttachment(att) || this.attachments.isVideoAttachment(att));
     if (
       (checklistCfg.enabled || usingExternalPlan) &&
       planContext &&
@@ -7574,7 +3429,14 @@ export class Agent {
     // Soul is the bot's identity (slot #1 in system prompt), like hermes SOUL.md
     const soulContext = this.soul ? `\n\n${this.soul}` : "";
 
-    const runSystemPrompt = options.systemPromptOverride ?? this.systemPrompt;
+    // Client instructions for this turn (voice answer format) live here, not in the user's
+    // text, so they steer the answer without being persisted, echoed or graded as a requirement.
+    const runSystemPrompt =
+      (options.systemPromptOverride ?? this.systemPrompt) +
+      (options.turnInstructions?.trim() ? `
+
+## Instructions for this turn
+${options.turnInstructions.trim()}` : "");
     const baseSystemPrompt =
       soulContext +
       runSystemPrompt +
@@ -7774,6 +3636,9 @@ export class Agent {
      * verdict it produced was about the stop message rather than about any work.
      */
     let runAbortedEarly: string | undefined;
+    // Tool schemas offered on the latest main call; the iteration-limit wrap-up resends them so
+    // providers that reject tool_use history without tool definitions (Anthropic) accept it.
+    let lastExposedTools: ReturnType<Executor["getToolDefinitions"]> | undefined;
     const repeatedToolCalls = new Map<string, number>();
     const successfulMutationCalls = new Set<string>();
     let malformedToolCallAttempts = 0;
@@ -8086,7 +3951,6 @@ export class Agent {
           contextOptions?.charLimit ?? maxContextChars
         );
 
-
         const volatileSuffix = `${clippedDynamicMemory}${checklistHint}${runJournalHint}${visionNudgeHint}${workingStateHint ? `\n\n[Current working state]\n${workingStateHint}` : ""}`.trim();
         this.logger.debug("Prompt context metrics", {
           staticPromptHash: createHash("sha256").update(clippedPrompt).digest("hex").slice(0, 16),
@@ -8238,6 +4102,7 @@ export class Agent {
             mainGenOptions.tools = allToolDefs;
           }
         }
+        lastExposedTools = mainGenOptions.tools;
         // Reset per-turn so a native call from a previous iteration never re-executes.
         currentNativeToolCalls = undefined;
         currentThinkingBlocks = undefined;
@@ -8930,7 +4795,7 @@ export class Agent {
         // detectFalseCompletionClaim (above, in the toolResultsMap.size === 0 branch) cannot
         // catch this: it only fires when NO tool call happened at all this iteration, but here
         // one did - it just didn't persist anything.
-        if (!anyFileWrittenThisRun && falseWriteClaimNudges < 2 && this.detectFileCreationClaim(cleanedResponse)) {
+        if (!anyFileWrittenThisRun && falseWriteClaimNudges < 2 && detectFileCreationClaim(cleanedResponse)) {
           falseWriteClaimNudges++;
           this.logger.warn("[TOOL-CALLS] Detected a file-creation claim with no successful write this run, nudging", {
             attempt: falseWriteClaimNudges,
@@ -9173,7 +5038,7 @@ export class Agent {
         // of emitting the [TOOL:filesystem action=write ...] block, so nothing was written.
         // Nudge it once or twice to actually call the tool before giving up and letting the
         // fence stand as the final (non-functional) answer.
-        const unexecutedFence = this.detectUnexecutedCodeFence(response);
+        const unexecutedFence = detectUnexecutedCodeFence(response);
         if (unexecutedFence && unexecutedCodeFenceNudges < 2) {
           unexecutedCodeFenceNudges++;
           this.logger.warn("[TOOL-CALLS] Detected unexecuted code fence, nudging model to write it", {
@@ -9206,7 +5071,7 @@ export class Agent {
         // Guardrail: the model claimed in prose that a tool ran / files were submitted, but
         // emitted no marker and no native tool_call - nothing actually happened. Nudge it to
         // emit the real call instead of letting the false claim stand as the final answer.
-        const falseCompletionClaim = this.detectFalseCompletionClaim(response);
+        const falseCompletionClaim = detectFalseCompletionClaim(response);
         if (falseCompletionClaim && falseCompletionClaimNudges < 2) {
           falseCompletionClaimNudges++;
           this.logger.warn("[TOOL-CALLS] Detected false completion claim with no tool call, nudging model", {
@@ -9237,7 +5102,7 @@ export class Agent {
         // Guardrail: the model announced FUTURE work ("I will now create X", "ich erstelle
         // jetzt Y") but emitted no tool call - the intention became the final answer and the
         // work never happened. Nudge it to actually emit the call instead of narrating it.
-        const forwardIntentClaim = this.detectForwardIntentClaim(response);
+        const forwardIntentClaim = detectForwardIntentClaim(response);
         if (forwardIntentClaim && forwardIntentClaimNudges < 3) {
           forwardIntentClaimNudges++;
           this.logger.warn("[TOOL-CALLS] Detected announced-but-unexecuted action, nudging model to emit the call", {
@@ -9301,7 +5166,7 @@ export class Agent {
         if (
           pendingToolStagingContinuation &&
           toolStagingContinuationNudges < 2 &&
-          !this.looksLikeFinalReport(cleanedResponse)
+          !looksLikeFinalReport(cleanedResponse)
         ) {
           toolStagingContinuationNudges++;
           const { id, nextOffset } = pendingToolStagingContinuation;
@@ -9420,6 +5285,31 @@ export class Agent {
         browserToolsCount,
         cleanedResponseLength: cleanedResponse.length,
       });
+
+      // Out of iterations right after a tool batch: the only text left is what the model wrote
+      // BEFORE those tools ran ("Ich korrigiere das noch..."), so the run ended on an
+      // announcement and the user never heard that the work was done. Give the model one
+      // tool-free turn to report the outcome instead. Not for CodingAgent runs
+      // (getCurrentStepId): their attempt loop continues or summarizes on its own.
+      if (iterations >= adjustedControls.maxIterations && !this.stopRequested && !options.getCurrentStepId) {
+        const wrapUp = await this.generateIterationLimitWrapUp(
+          buildMessages,
+          lastExposedTools,
+          adjustedControls.maxOutputTokens,
+          options.localMessageId,
+          emit
+        );
+        if (wrapUp) {
+          finalResponse = wrapUp;
+          toolsJustExecuted = false;
+          if (options.stream && options.onChunk) options.onChunk(wrapUp);
+          const displayId = emitDisplayText(wrapUp);
+          if (displayId) {
+            lastDisplayMessageId = displayId;
+            lastDisplayText = wrapUp;
+          }
+        }
+      }
       continue; // Go to next iteration with tool results in conversation
     }
 
@@ -9586,7 +5476,7 @@ export class Agent {
         // issues/suggestions keys - into improvedResponse instead of writing prose.
         // Adopting that verbatim would show raw self-critique JSON to the user as if it
         // were the answer, so reject anything that parses as that schema.
-        if (this.looksLikeReflectionSchemaLeak(improved)) {
+        if (looksLikeReflectionSchemaLeak(improved)) {
           emit("guardrail", "Reflection improvement rejected", {
             reason: "improved_response_is_evaluation_json",
             attempt: reflectionAttempt,
@@ -9958,6 +5848,58 @@ export class Agent {
       ...(runAbortedEarly ? { abortedReason: runAbortedEarly } : {}),
       ...(!runAbortedEarly && iterations >= adjustedControls.maxIterations ? { iterationLimitReached: true } : {}),
     };
+  }
+
+  /**
+   * One tool-free model turn after the iteration budget ran out mid-work, so the run ends with
+   * a report of what was done instead of the announcement written before the last tool batch.
+   * Returns undefined when the model produced no usable text; the caller then keeps its
+   * existing final text (and the blank-response fallback still applies).
+   */
+  private async generateIterationLimitWrapUp(
+    buildMessages: (mode: "full" | "compact" | "minimal") => LLMMessage[],
+    tools: ReturnType<Executor["getToolDefinitions"]> | undefined,
+    maxOutputTokens: number,
+    localMessageId: string | undefined,
+    emit: (type: AgentRunEventType, message: string, data?: Record<string, unknown>) => void
+  ): Promise<string | undefined> {
+    const prompt: LLMMessage = {
+      role: "user",
+      content:
+        "The step budget for this run is used up - do not call any more tools. In the same language I used, " +
+        "tell me in a few sentences what you actually got done (using the tool results above), what is still open if " +
+        "anything, and where I find the result. Do not announce further actions.",
+      metadata: internalPromptMetadata("iteration_limit_wrap_up"),
+    };
+    await this.conversation.addMessage(prompt);
+    this.history.add(prompt, "iteration_limit_wrap_up_prompt");
+    emit("internal_instruction", "Schrittbudget aufgebraucht - fasse das Ergebnis zusammen...", {
+      kind: "iteration_limit_wrap_up",
+    });
+
+    try {
+      const result = await this.provider.generate(buildMessages("full"), {
+        maxTokens: Math.min(maxOutputTokens, 2000),
+        ...(tools && tools.length > 0 ? { tools } : {}),
+        signal: this.abortController?.signal,
+      });
+      // A model that ignores the instruction and calls a tool anyway: keep only its prose.
+      const markerAt = result.content.indexOf("[TOOL:");
+      const text = (markerAt >= 0 ? result.content.slice(0, markerAt) : result.content).trim();
+      if (!text) return undefined;
+
+      const metadata: Record<string, unknown> = { llmOnly: true };
+      if (localMessageId) metadata.localMessageId = localMessageId;
+      const assistant: LLMMessage = { role: "assistant", content: text, metadata };
+      await this.conversation.addMessage(assistant);
+      this.history.add(assistant);
+      return text;
+    } catch (error) {
+      this.logger.warn("Iteration-limit wrap-up failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
   }
 
   /**

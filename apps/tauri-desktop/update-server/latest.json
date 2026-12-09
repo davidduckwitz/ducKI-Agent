@@ -1,11 +1,11 @@
 {
-  "version": "1.0.23",
-  "notes": "UI ToolCall Fixes - Boxen werden nach 5 Sekunden ausgeblendet",
-  "pub_date": "2026-11-04T14:17:04Z",
+  "version": "1.0.35",
+  "notes": "Fernzugriff vom Handy: Sprachmodus unterwegs ueber Tailscale (HTTPS), als App auf dem Startbildschirm installierbar",
+  "pub_date": "2026-12-09T14:54:03Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOGZ1TnhBcm1WZGo2K3R4TnNKQ2NmdFJaWE1uQWZDM2NaVFh4a0xxVlJMbFdZUGRza0RrbVFNV3B4cXBEZUxIV3hUSnRjVDFRVlFXaExyMFl5ZXprRndzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkzODAxODI0CWZpbGU6RHVjS0kgTm9kZV8xLjAuMjNfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4yMwpzdWRDU3ZHemQ3RWwwVStZN2xWRjVXQTFyaG10c2N3R05oVWFKeXhVbkNFb3hTTkJnZGhSMnp2czBXUTRLK0RDaUJCNEdCZ01PWkdXYW1ESGRBRnZEQT09Cg==",
-      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.23_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFNyUHdlVlNBc0pHb0ZONjNPMDVHQmlVckt1dHZXVGhGdEhZdHlBTDNtbTFlWnd5TWd2L21XM01WNVJXVEdocG5DZ090ZzIvTW5pYmxoanY0eVZZeUE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODI4MDQzCWZpbGU6RHVjS0kgTm9kZV8xLjAuMzVfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zNQoxa1FYbGphdVd6VzVXNnc2V2tvRHZRMitzc1JlWTBXTUZuQWVyV25ZV0EvMHdjVWFwSldGZWRjOWJkdVF3d2h6TUlad2E5T0kyVFlnVERHU2lMZ2REZz09Cg==",
+      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.35_x64-setup.exe"
     }
   }
 }

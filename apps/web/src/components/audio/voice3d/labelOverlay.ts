@@ -8,6 +8,10 @@ export interface LabelPickOptions {
   height: number;
   /** Screen area (css px) to keep free, e.g. the orb. */
   avoid: { x: number; y: number; width: number; height: number } | null;
+  /** Nodes that must be labelled while on screen (wiki notes the agent is looking up). */
+  pinned?: number[];
+  /** Nodes the user points at (hover, selection, search hits): labelled like pinned, in sky blue. */
+  highlight?: number[];
 }
 
 const MAX_LABELS: Record<VoiceBackdropLabels, number> = { none: 0, titles: 9, "titles-notes": 5 };
@@ -19,7 +23,8 @@ const MAX_LABELS: Record<VoiceBackdropLabels, number> = { none: 0, titles: 9, "t
  */
 export function pickLabelNodes(projected: ProjectedNode[], graph: VoiceMemoryGraph, options: LabelPickOptions): number[] {
   const limit = MAX_LABELS[options.mode];
-  if (!limit) return [];
+  const pinned = [...new Set([...(options.highlight ?? []), ...(options.pinned ?? [])])];
+  if (!limit && pinned.length === 0) return [];
   const margin = 24;
   const spacing = options.mode === "titles-notes" ? 190 : 120;
   const avoid = options.avoid;
@@ -36,8 +41,16 @@ export function pickLabelNodes(projected: ProjectedNode[], graph: VoiceMemoryGra
   };
   candidates.sort((a, b) => score(b) - score(a));
   const chosen: ProjectedNode[] = [];
+  // Pinned first, even slightly behind the centre or next to the orb - they are what the
+  // agent is reading right now, so they win over spacing and the label limit.
+  for (const index of pinned.slice(0, 5)) {
+    const point = projected[index];
+    if (!point || point.depth > 0.6 || point.x < margin || point.y < margin || point.x > options.width - margin || point.y > options.height - margin) continue;
+    chosen.push(point);
+  }
   for (const point of candidates) {
-    if (chosen.length >= limit) break;
+    if (pinned.includes(point.index)) continue;
+    if (chosen.length >= limit + Math.min(pinned.length, 5)) break;
     if (chosen.some((other) => Math.abs(other.x - point.x) < spacing && Math.abs(other.y - point.y) < spacing * 0.45)) continue;
     chosen.push(point);
   }
@@ -55,6 +68,7 @@ export class LabelOverlay {
   private mode: VoiceBackdropLabels = "none";
   private chosen: number[] = [];
   private lastPick = -Infinity;
+  private pinnedKey = "";
 
   constructor(private readonly layer: HTMLElement) {}
 
@@ -67,8 +81,14 @@ export class LabelOverlay {
   }
 
   update(now: number, graph: VoiceMemoryGraph | null, projected: ProjectedNode[], options: Omit<LabelPickOptions, "mode">): void {
-    if (!graph || this.mode === "none") { this.clear(); return; }
-    if (now - this.lastPick > 1400) {
+    const pinned = options.pinned ?? [];
+    const highlight = options.highlight ?? [];
+    if (!graph || (this.mode === "none" && pinned.length === 0 && highlight.length === 0)) { this.clear(); return; }
+    const pinnedKey = `${pinned.join(",")}|${highlight.join(",")}`;
+    // A new focus re-picks at once, and keeps re-picking quickly while the graph turns.
+    const interval = pinned.length || highlight.length ? 300 : 1400;
+    if (pinnedKey !== this.pinnedKey || now - this.lastPick > interval) {
+      this.pinnedKey = pinnedKey;
       this.lastPick = now;
       this.chosen = pickLabelNodes(projected, graph, { ...options, mode: this.mode });
       for (const [index, element] of this.pool) {
@@ -93,11 +113,17 @@ export class LabelOverlay {
         requestAnimationFrame(() => { created.style.opacity = "var(--label-opacity)"; });
       }
       element.dataset.leaving = "0";
+      const isPinned = pinned.includes(index);
+      const isHighlighted = !isPinned && highlight.includes(index);
+      element.style.filter = isPinned ? "drop-shadow(0 0 6px rgba(251, 191, 36, 0.85))"
+        : isHighlighted ? "drop-shadow(0 0 6px rgba(56, 189, 248, 0.9))" : "";
+      const heading = element.firstElementChild as HTMLElement | null;
+      if (heading) heading.style.color = isPinned ? "#fde68a" : isHighlighted ? "#e0f2fe" : "";
       if (element.style.opacity === "0") element.style.opacity = "var(--label-opacity)";
       const offset = index === graph.rootIndex ? 18 : 10;
       element.style.transform = `translate3d(${point.x.toFixed(1)}px, ${(point.y + offset).toFixed(1)}px, 0) translateX(-50%)`;
       // Labels drifting toward the back dim with their node.
-      element.style.setProperty("--label-opacity", String(Math.max(0.35, Math.min(0.9, 0.75 - point.depth * 0.5))));
+      element.style.setProperty("--label-opacity", isPinned || isHighlighted ? "1" : String(Math.max(0.35, Math.min(0.9, 0.75 - point.depth * 0.5))));
     }
   }
 
@@ -122,9 +148,22 @@ export class LabelOverlay {
     return element;
   }
 
+  /** On-screen boxes (relative to the layer) of the labels currently shown - for click picking. */
+  hitRects(): Array<{ index: number; rect: { left: number; top: number; right: number; bottom: number } }> {
+    const base = this.layer.getBoundingClientRect();
+    const out: Array<{ index: number; rect: { left: number; top: number; right: number; bottom: number } }> = [];
+    for (const [index, element] of this.pool) {
+      if (element.dataset.leaving === "1" || element.style.opacity === "0") continue;
+      const r = element.getBoundingClientRect();
+      out.push({ index, rect: { left: r.left - base.left, top: r.top - base.top, right: r.right - base.left, bottom: r.bottom - base.top } });
+    }
+    return out;
+  }
+
   clear(): void {
     for (const element of this.pool.values()) element.remove();
     this.pool.clear();
     this.chosen = [];
+    this.pinnedKey = "";
   }
 }

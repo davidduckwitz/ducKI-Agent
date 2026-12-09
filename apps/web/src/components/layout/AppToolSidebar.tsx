@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { AppWindow, ArrowLeft, ArrowRight, Bug, ChevronRight, Circle, Clipboard, Download, Globe2, History, Loader2, PanelRightClose, Play, RefreshCw, RotateCw, TerminalSquare, Trash2 } from "lucide-react";
+import { AppWindow, ArrowLeft, ArrowRight, Bug, ChevronRight, Circle, Clipboard, Download, Globe2, History, Loader2, PanelRightClose, Play, RefreshCw, RotateCw, ScrollText, TerminalSquare, Trash2 } from "lucide-react";
 import { usePlugins, frontendPlugins } from "../../lib/usePlugins";
 import { useAppStore } from "../../lib/store";
 import { useUiStore, type AppSidebarTool } from "../../lib/uiStore";
 import { SplitHandle } from "../ui/split-handle";
 import { ErrorBoundary } from "../chat/ErrorBoundary";
 import { useBrowserActivityStore, type BrowserActivity } from "../../lib/browserActivityStore";
+import { useShellActivityStore, type ShellActivity } from "../../lib/shellActivityStore";
 
 function AppsList() {
   const navigate = useNavigate();
@@ -15,6 +16,7 @@ function AppsList() {
   const tools = [
     { id: "browser" as const, name: "Browser", description: "Interner Browser mit gemeinsamer Agent-Session", icon: Globe2 },
     { id: "terminal" as const, name: "Terminal", description: "Shell und Prozesse im gemeinsamen Agent-Kontext", icon: TerminalSquare },
+    { id: "shell" as const, name: "Shell-Verlauf", description: "Befehle und Ausgaben, die der Agent ausgeführt hat", icon: ScrollText },
   ];
   return <div className="space-y-2 p-3">
     {tools.map(({ id, name, description, icon: Icon }) => <button key={id} onClick={() => setTool(id)} className="flex w-full items-center gap-3 rounded-lg border border-border bg-card/60 p-3 text-left transition hover:bg-accent">
@@ -29,6 +31,8 @@ function AppsList() {
 function BrowserTool() {
   const { socket, browserSessions, refreshBrowserSessions, controlBrowserSession } = useAppStore();
   const navigationRequest = useUiStore((s) => s.browserNavigationRequest);
+  const focusRequest = useUiStore((s) => s.browserFocusRequest);
+  const handledFocusNonce = useRef(0);
   const [selected, setSelected] = useState("");
   const [url, setUrl] = useState("https://");
   const [frame, setFrame] = useState<{ data: string; format: string; width?: number; height?: number; timestamp?: string }>();
@@ -87,6 +91,29 @@ function BrowserTool() {
     })().catch(() => { if (!cancelled) setBusy(false); });
     return () => { cancelled = true; };
   }, [navigationRequest, selected, refreshBrowserSessions, controlBrowserSession]);
+  // A voice tool chip (or the agent starting a browser call in the voice tab) asks to follow the
+  // agent's session: re-list sessions (the agent may just have launched one) and select it -
+  // falling back to the default session, which is the one the agent drives.
+  useEffect(() => {
+    if (!focusRequest || focusRequest.nonce === handledFocusNonce.current) return;
+    handledFocusNonce.current = focusRequest.nonce;
+    let cancelled = false;
+    void (async () => {
+      await refreshBrowserSessions();
+      if (cancelled) return;
+      const sessions = useAppStore.getState().browserSessions;
+      const target = sessions.find((entry) => entry.tabId === focusRequest.sessionId)
+        ?? sessions.find((entry) => entry.isDefault)
+        ?? sessions[sessions.length - 1];
+      if (target && target.tabId !== selected) {
+        setSelected(target.tabId);
+        setFrame(undefined);
+        latestFrameAtRef.current = 0;
+      }
+      setShowTimeline(true);
+    })();
+    return () => { cancelled = true; };
+  }, [focusRequest, selected, refreshBrowserSessions]);
   useEffect(() => {
     if (!socket || !sessionId) return;
     const onFrame = (next: { sessionId: string; data: string; format: string; width?: number; height?: number; timestamp?: string }) => {
@@ -274,9 +301,70 @@ function TerminalTool() {
   return <div className="flex min-h-0 flex-1 flex-col bg-zinc-950 text-zinc-100"><div className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-xs leading-5">{lines.map((line, i) => <div key={i}>{line}</div>)}{busy && <div className="text-emerald-400">läuft …</div>}<div ref={bottomRef}/></div><form onSubmit={(e) => { e.preventDefault(); run(); }} className="flex items-center border-t border-zinc-800 px-3 py-2 font-mono text-sm"><span className="mr-2 text-emerald-400">❯</span><input autoFocus value={command} onChange={(e) => setCommand(e.target.value)} disabled={busy} className="min-w-0 flex-1 bg-transparent outline-none" placeholder="Befehl eingeben…" /></form></div>;
 }
 
+function formatDuration(start: string, end?: string): string | undefined {
+  if (!end) return undefined;
+  const ms = Date.parse(end) - Date.parse(start);
+  if (!Number.isFinite(ms) || ms < 0) return undefined;
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+function ShellEntry({ entry, highlighted }: { entry: ShellActivity; highlighted: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(true);
+  useEffect(() => {
+    if (highlighted) ref.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [highlighted]);
+  const text = [entry.output, entry.stdout, entry.stderr ? `[stderr]\n${entry.stderr}` : undefined, entry.error ? `Fehler: ${entry.error}` : undefined].filter(Boolean).join("\n");
+  const duration = formatDuration(entry.startedAt, entry.completedAt);
+  const failed = entry.status === "failed" || (entry.exitCode !== undefined && entry.exitCode !== 0);
+  return (
+    <div ref={ref} className={`border-b border-zinc-800/80 px-3 py-2 transition-colors ${highlighted ? "bg-indigo-950/50" : ""}`}>
+      <div className="flex items-start gap-2">
+        <button type="button" onClick={() => setOpen((v) => !v)} className="mt-0.5 text-emerald-400" title={open ? "Ausgabe einklappen" : "Ausgabe anzeigen"}>❯</button>
+        <div className="min-w-0 flex-1">
+          <div className="whitespace-pre-wrap break-all text-zinc-100">{entry.command}</div>
+          <div className="mt-0.5 flex flex-wrap gap-x-3 text-[10px] text-zinc-500">
+            <span>{new Date(entry.startedAt).toLocaleTimeString()}</span>
+            {entry.action && entry.action !== "run" && <span>{entry.action}</span>}
+            {entry.cwd && <span className="truncate" title={entry.cwd}>{entry.cwd}</span>}
+            {duration && <span>{duration}</span>}
+            {entry.status === "executing" ? <span className="text-indigo-300">läuft …</span> : entry.exitCode !== undefined ? <span className={failed ? "text-red-400" : "text-emerald-400"}>Exit {entry.exitCode}</span> : <span className={failed ? "text-red-400" : "text-emerald-400"}>{failed ? "Fehler" : "OK"}</span>}
+          </div>
+        </div>
+        <button type="button" onClick={() => void navigator.clipboard.writeText(text ? `${entry.command}\n${text}` : entry.command)} className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200" title="Befehl und Ausgabe kopieren"><Clipboard className="h-3.5 w-3.5" /></button>
+      </div>
+      {open && text && <pre className={`mt-1 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded bg-black/40 p-2 text-[11px] leading-4 ${failed ? "text-red-200" : "text-zinc-300"}`}>{text}</pre>}
+    </div>
+  );
+}
+
+/** Read-only log of the commands the agent ran (shell tool), separate from the interactive Terminal. */
+function ShellTool() {
+  const entries = useShellActivityStore((s) => s.entries);
+  const clear = useShellActivityStore((s) => s.clear);
+  const focusId = useUiStore((s) => s.shellFocusId);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focusId) bottomRef.current?.scrollIntoView();
+  }, [entries.length, focusId]);
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-zinc-950 font-mono text-xs text-zinc-100">
+      <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-1.5 text-[11px] text-zinc-400">
+        <span>Agent-Befehle · {entries.length}</span>
+        <button type="button" onClick={clear} className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-zinc-800 hover:text-zinc-200" title="Verlauf leeren"><Trash2 className="h-3 w-3" />Leeren</button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        {entries.length === 0 ? <p className="p-3 text-zinc-500">Noch keine Befehle vom Agenten. Sobald er das Shell-Tool nutzt, erscheinen Befehl und Ausgabe hier.</p>
+          : entries.map((entry) => <ShellEntry key={entry.id} entry={entry} highlighted={entry.id === focusId} />)}
+        <div ref={bottomRef} />
+      </div>
+    </div>
+  );
+}
+
 export function AppToolSidebar() {
   const { appSidebarOpen, appSidebarWidth, appSidebarTool, setAppSidebarWidth, setAppSidebarTool, setAppSidebarOpen } = useUiStore();
-  const tabs: Array<{ id: AppSidebarTool; label: string; icon: typeof AppWindow }> = [{ id: "apps", label: "Apps", icon: AppWindow }, { id: "browser", label: "Browser", icon: Globe2 }, { id: "terminal", label: "Terminal", icon: TerminalSquare }];
+  const tabs: Array<{ id: AppSidebarTool; label: string; icon: typeof AppWindow }> = [{ id: "apps", label: "Apps", icon: AppWindow }, { id: "browser", label: "Browser", icon: Globe2 }, { id: "terminal", label: "Terminal", icon: TerminalSquare }, { id: "shell", label: "Shell", icon: ScrollText }];
   if (!appSidebarOpen) return <button onClick={() => setAppSidebarOpen(true)} className="hidden w-10 shrink-0 items-center justify-center border-l border-border bg-card text-muted-foreground hover:text-foreground lg:flex" title="Apps öffnen"><AppWindow className="h-5 w-5" /></button>;
-  return <><SplitHandle value={appSidebarWidth} onChange={setAppSidebarWidth} direction="left" ariaLabel="Apps-Seitenleiste vergrößern"/><aside style={{ width: appSidebarWidth }} className="hidden min-h-0 shrink-0 flex-col border-l border-border bg-card lg:flex"><div className="flex h-12 shrink-0 items-center border-b border-border px-1">{tabs.map(({ id, label, icon: Icon }) => <button key={id} onClick={() => setAppSidebarTool(id)} className={`flex h-full items-center gap-1.5 border-b-2 px-2 text-xs ${appSidebarTool === id ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}><Icon className="h-4 w-4"/>{label}</button>)}<button onClick={() => setAppSidebarOpen(false)} className="ml-auto rounded p-2 text-muted-foreground hover:bg-accent" title="Einklappen"><PanelRightClose className="h-4 w-4"/></button></div><ErrorBoundary fallback={<div className="p-4 text-sm text-destructive">Dieses Tool konnte nicht geladen werden. Die übrige Oberfläche bleibt verfügbar.</div>}>{appSidebarTool === "apps" ? <div className="min-h-0 flex-1 overflow-auto"><AppsList/></div> : appSidebarTool === "browser" ? <BrowserTool/> : <TerminalTool/>}</ErrorBoundary></aside></>;
+  return <><SplitHandle value={appSidebarWidth} onChange={setAppSidebarWidth} direction="left" ariaLabel="Apps-Seitenleiste vergrößern"/><aside style={{ width: appSidebarWidth }} className="hidden min-h-0 shrink-0 flex-col border-l border-border bg-card lg:flex"><div className="flex h-12 shrink-0 items-center border-b border-border px-1">{tabs.map(({ id, label, icon: Icon }) => <button key={id} onClick={() => setAppSidebarTool(id)} className={`flex h-full items-center gap-1.5 border-b-2 px-2 text-xs ${appSidebarTool === id ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}><Icon className="h-4 w-4"/>{label}</button>)}<button onClick={() => setAppSidebarOpen(false)} className="ml-auto rounded p-2 text-muted-foreground hover:bg-accent" title="Einklappen"><PanelRightClose className="h-4 w-4"/></button></div><ErrorBoundary fallback={<div className="p-4 text-sm text-destructive">Dieses Tool konnte nicht geladen werden. Die übrige Oberfläche bleibt verfügbar.</div>}>{appSidebarTool === "apps" ? <div className="min-h-0 flex-1 overflow-auto"><AppsList/></div> : appSidebarTool === "browser" ? <BrowserTool/> : appSidebarTool === "shell" ? <ShellTool/> : <TerminalTool/>}</ErrorBoundary></aside></>;
 }

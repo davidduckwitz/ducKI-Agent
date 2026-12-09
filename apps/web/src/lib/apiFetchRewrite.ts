@@ -32,6 +32,14 @@ export function resolveApiUrl(rawUrl: string, origin: string, apiBase: string): 
   // hosts (including an already-remote backend) pass through unchanged.
   if (parsed.origin !== origin) return null;
   if (parsed.pathname !== "/api" && !parsed.pathname.startsWith("/api/")) return null;
+  // A proxy prefix can itself start with "/api/" (HA Ingress: "/api/hassio_ingress/<token>",
+  // apiBase "<prefix>/api"). Anything already below that prefix - its API calls and its static
+  // files like "<prefix>/sw.js" - is addressed correctly and must not be prefixed again.
+  const base = new URL(apiBase, origin);
+  const appPrefix = base.pathname.replace(/\/api\/?$/, "");
+  if (base.origin === origin && appPrefix && (parsed.pathname === appPrefix || parsed.pathname.startsWith(`${appPrefix}/`))) {
+    return null;
+  }
 
   const rest = parsed.pathname.slice("/api".length); // "" or "/foo/bar"
   const rewritten = `${apiBase}${rest}${parsed.search}${parsed.hash}`;

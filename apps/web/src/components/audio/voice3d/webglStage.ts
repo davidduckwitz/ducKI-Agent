@@ -1,16 +1,48 @@
 import * as THREE from "three";
-import type { VoiceBackdropLabels } from "../../../hooks/useVoiceSettings";
+import type { VoiceBackdropColorMode, VoiceBackdropLabels } from "../../../hooks/useVoiceSettings";
 import type { VoiceMemoryGraph } from "../voiceMemoryGraph";
 import type { VoiceAudioFeatures } from "./audioFeatures";
 import { LabelOverlay } from "./labelOverlay";
 import { MemoryBackdrop, type ProjectedNode } from "./memoryBackdrop";
 import { AudioTexture, OrbLayer } from "./orbLayer";
 import { SynapseScheduler } from "./synapseBolts";
+import { resolveWikiFocus, type WikiFocusRequest } from "./wikiFocus";
+import { neighborsOf, notesInFolder, pickNode } from "./graphInteraction";
+
+/** What the user is pointing at / has picked in the graph (indices into the current graph). */
+export interface GraphInteractionState {
+  hovered: number | null;
+  selected: number | null;
+  /** Filter / search result: everything else is dimmed. null = no filter. */
+  visible: Set<number> | null;
+  /** Extra labelled nodes, e.g. search hits. */
+  highlight: number[];
+}
 
 export interface VoiceStageHandle {
   setGraph(graph: VoiceMemoryGraph | null): void;
+  /** Turn to / light up what the agent is looking up in the wiki; null resumes the free spin. */
+  setWikiFocus(request: WikiFocusRequest | null): void;
   setLabelMode(mode: VoiceBackdropLabels): void;
   setOrbAnchor(element: HTMLElement | null): void;
+  setColorMode(mode: VoiceBackdropColorMode): void;
+  /** Free-spin multiplier, 0 pauses. */
+  setSpeed(factor: number): void;
+  /** Node under a point (css px relative to the canvas), labels included. */
+  pick(x: number, y: number): number | null;
+  dragStart(): void;
+  drag(dx: number, dy: number, dtMs: number): void;
+  dragEnd(): void;
+  zoomBy(factor: number): void;
+  /** Current zoom target, for the control bar. */
+  readonly zoom: number;
+  flyTo(index: number | null): void;
+  resetView(): void;
+  setInteraction(state: GraphInteractionState): void;
+  /** Bolts from a note out to all of its linked notes. */
+  strikeNeighbors(index: number): void;
+  /** Element kept glued (via transform) to the screen position of `index` each frame; hidden off-screen. */
+  setInfoAnchor(element: HTMLElement | null, index: number | null): void;
   dispose(): void;
 }
 
@@ -49,6 +81,32 @@ export function createWebGLStage(options: {
   let scheduler: SynapseScheduler | null = null;
   let orbAnchor: HTMLElement | null = null;
   let width = 0, height = 0;
+  let focusRequest: WikiFocusRequest | null = null;
+  /** Bolts to fire at focused notes: all hits once when a result arrives, then the top one periodically. */
+  let strikeBurst = false;
+  let lastStrike = 0;
+  let interaction: GraphInteractionState = { hovered: null, selected: null, visible: null, highlight: [] };
+  let infoAnchor: HTMLElement | null = null;
+  let infoIndex: number | null = null;
+  /** [target, from] pairs still to fire for "Verknüpfte zeigen". */
+  let pendingNeighborStrikes: Array<[number, number]> = [];
+  const applyInteraction = () => {
+    const graph = backdrop.memoryGraph;
+    if (!graph) return;
+    const valid = (index: number | null) => (index !== null && index < graph.nodes.length ? index : null);
+    const center = valid(interaction.hovered) ?? valid(interaction.selected);
+    let members: Set<number> | null = null;
+    if (center !== null) {
+      const node = graph.nodes[center]!;
+      members = new Set([center, ...(node.kind === "folder" ? notesInFolder(graph, center) : []), ...neighborsOf(graph, center)]);
+    }
+    backdrop.setEmphasis({ visible: interaction.visible, center, members });
+  };
+  const applyFocus = () => {
+    const resolved = resolveWikiFocus(backdrop.memoryGraph, focusRequest);
+    backdrop.setFocus(resolved);
+    strikeBurst = resolved?.phase === "found";
+  };
 
   const applyQuality = () => {
     renderer.setPixelRatio(Math.min(devicePixelRatio || 1, QUALITY[tier]!.maxPixelRatio));
@@ -103,6 +161,21 @@ export function createWebGLStage(options: {
       if (size > 0 && y + size > 0 && y < height) orbRect = { x, y, width: size, height: size };
     }
     if (orbRect) backdrop.focusOn(orbRect.x + orbRect.width / 2, orbRect.y + orbRect.height / 2);
+    const focused = backdrop.focusedIndices;
+    if (scheduler && pendingNeighborStrikes.length) {
+      // Staggered a little so "Verknüpfte zeigen" reads as a burst, not one flash.
+      for (const [target, from] of pendingNeighborStrikes.splice(0, reduced ? 12 : 3)) scheduler.strike(target, now, from);
+    }
+    if (scheduler && focused.length) {
+      if (strikeBurst) {
+        strikeBurst = false;
+        lastStrike = now;
+        for (const index of focused.slice(0, reduced ? 1 : 6)) scheduler.strike(index, now);
+      } else if (!reduced && now - lastStrike > (focusRequest?.phase === "searching" ? 650 : 1100)) {
+        lastStrike = now;
+        scheduler.strike(focused[0]!, now);
+      }
+    }
     backdrop.update(seconds, reduced, features.outputEnergy, scheduler, now, height * renderer.getPixelRatio());
 
     renderer.setScissorTest(false);
@@ -123,7 +196,19 @@ export function createWebGLStage(options: {
     canvas.dataset.quality = String(tier);
     canvas.dataset.discharges = String(scheduler?.discharges.length ?? 0);
 
-    labels.update(now, backdrop.memoryGraph, backdrop.project(width, height, projected), { width, height, avoid: orbRect });
+    const highlight = [interaction.hovered, interaction.selected, ...interaction.highlight]
+      .filter((index): index is number => index !== null && index < (backdrop.memoryGraph?.nodes.length ?? 0));
+    labels.update(now, backdrop.memoryGraph, backdrop.project(width, height, projected), { width, height, avoid: orbRect, pinned: focused, highlight: [...new Set(highlight)] });
+    if (infoAnchor) {
+      const point = infoIndex !== null ? projected[infoIndex] : undefined;
+      if (point && point.depth < 0.9 && point.x > 0 && point.y > 0 && point.x < width && point.y < height) {
+        infoAnchor.style.visibility = "visible";
+        infoAnchor.style.transform = `translate3d(${point.x.toFixed(1)}px, ${point.y.toFixed(1)}px, 0)`;
+        infoAnchor.dataset.side = point.x > width * 0.62 ? "left" : "right";
+      } else {
+        infoAnchor.style.visibility = "hidden";
+      }
+    }
   };
   frame = requestAnimationFrame(render);
 
@@ -132,9 +217,46 @@ export function createWebGLStage(options: {
       backdrop.setGraph(graph);
       scheduler = graph ? new SynapseScheduler(graph, Math.random, MAX_DISCHARGES) : null;
       labels.clear();
+      pendingNeighborStrikes = [];
+      applyFocus();
+      applyInteraction();
+    },
+    setWikiFocus(request) {
+      focusRequest = request;
+      applyFocus();
     },
     setLabelMode(mode) { labels.setMode(mode); },
     setOrbAnchor(element) { orbAnchor = element; },
+    setColorMode(mode) { backdrop.setColorMode(mode); },
+    setSpeed(factor) { backdrop.speedFactor = factor; },
+    pick(x, y) {
+      return pickNode(projected, x, y, { radius: 18, labels: labels.hitRects() })?.index ?? null;
+    },
+    dragStart() { backdrop.orbit.dragging = true; backdrop.orbit.yawVelocity = 0; backdrop.orbit.lastInput = performance.now(); },
+    drag(dx, dy, dtMs) {
+      backdrop.addYaw(backdrop.orbit.drag(dx, dy, dtMs, performance.now(), height));
+    },
+    dragEnd() { backdrop.orbit.dragging = false; backdrop.orbit.lastInput = performance.now(); },
+    zoomBy(factor) { backdrop.orbit.zoomBy(factor, performance.now()); },
+    get zoom() { return backdrop.orbit.zoomTarget; },
+    flyTo(index) { backdrop.flyTo(index); },
+    resetView() { backdrop.resetView(); },
+    setInteraction(state) {
+      interaction = state;
+      applyInteraction();
+    },
+    strikeNeighbors(index) {
+      const graph = backdrop.memoryGraph;
+      if (!graph || index >= graph.nodes.length) return;
+      const node = graph.nodes[index]!;
+      const targets = [...new Set([...(node.kind === "folder" ? notesInFolder(graph, index) : []), ...neighborsOf(graph, index)])];
+      pendingNeighborStrikes = targets.slice(0, 40).map((target): [number, number] => [target, index]);
+    },
+    setInfoAnchor(element, index) {
+      infoAnchor = element;
+      infoIndex = index;
+      if (element && index === null) element.style.visibility = "hidden";
+    },
     dispose() {
       cancelAnimationFrame(frame);
       observer.disconnect();

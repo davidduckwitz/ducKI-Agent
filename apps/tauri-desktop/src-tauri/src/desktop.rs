@@ -192,6 +192,20 @@ pub fn desktop_open_folder(app: AppHandle, kind: FolderKind) -> Result<(), Strin
     open_folder(&app, kind)
 }
 
+/// Opens a link in the system browser. Allowlisted to Tailscale's own pages (Settings ->
+/// Fernzugriff links to the tailnet admin to enable HTTPS/Serve, and to the download page) -
+/// the web UI must not become a general "open any URL on the host" primitive.
+#[tauri::command]
+pub fn desktop_open_url(app: AppHandle, url: String) -> Result<(), String> {
+    const ALLOWED: [&str; 2] = ["https://login.tailscale.com/", "https://tailscale.com/"];
+    if !ALLOWED.iter().any(|prefix| url.starts_with(prefix)) {
+        return Err("URL not allowed".into());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn get_startup_status(state: State<'_, AppState>) -> StartupStatus {
     state.startup.lock().unwrap().clone()

@@ -123,14 +123,14 @@ settingsRouter.get("/chatterbox/status", async (req, res, next) => {
 });
 settingsRouter.post("/chatterbox/:action", async (req, res, next) => {
   const action = req.params["action"];
-  if (!["start", "stop", "load", "unload", "auto-start"].includes(action || "")) {
+  if (!["start", "stop", "load", "unload", "setup", "auto-start"].includes(action || "")) {
     res.status(400).json(createApiError("Unknown Chatterbox action")); return;
   }
   const db = req.app.locals["db"] as DatabaseService;
   // Long model downloads/loads run in the background, with status/error polling in the UI.
   try {
     const task = action === "auto-start" ? autoStartChatterbox(db)
-      : controlChatterbox(db, action as "start" | "stop" | "load" | "unload");
+      : controlChatterbox(db, action as "start" | "stop" | "load" | "unload" | "setup");
     void task.catch((error) => console.error("Chatterbox action failed", error));
     res.status(202).json(createApiResponse({ accepted: true }));
   } catch (error) { next(error); }

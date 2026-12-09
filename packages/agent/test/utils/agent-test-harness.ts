@@ -1,4 +1,5 @@
 import { Agent } from "../../src/agent.ts";
+import type { ToolCallParser } from "../../src/parsers/tool-call-parser.ts";
 
 export type ParsedToolCall = { toolName: string; input: Record<string, unknown> } | undefined;
 
@@ -22,7 +23,9 @@ type PrivateAgentMethods = {
   nativeToolCallsToExtractResult: (calls: NativeToolCall[]) => ExtractResult;
 };
 
-/** Builds a real Agent with stub provider/db so private parser methods can be exercised directly. */
+type AgentInternals = { toolCallParser: ToolCallParser };
+
+/** Builds a real Agent with stub provider/db so its tool-call parser can be exercised directly. */
 export function createAgentForParserTests(): Agent {
   const provider = {
     generate: async () => ({ content: "" }),
@@ -42,8 +45,9 @@ export function createAgentForParserTests(): Agent {
   return new Agent(provider, db, undefined, { enablePlanning: false, enableReflection: false });
 }
 
+/** The parser methods live on the Agent's ToolCallParser (parsers/tool-call-parser.ts). */
 function asPrivate(agent: Agent): PrivateAgentMethods {
-  return agent as unknown as PrivateAgentMethods;
+  return (agent as unknown as AgentInternals).toolCallParser as unknown as PrivateAgentMethods;
 }
 
 export function parseToolCall(agent: Agent, text: string): ParsedToolCall {

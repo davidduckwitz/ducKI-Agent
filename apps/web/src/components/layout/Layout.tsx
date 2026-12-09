@@ -32,6 +32,7 @@ import { AppToolSidebar } from "./AppToolSidebar";
 import { UpdateStatusBar } from "./UpdateStatusBar";
 import { DesktopUpdateBanner } from "./DesktopUpdateBanner";
 import { useUiStore } from "../../lib/uiStore";
+import { FilePreviewModal } from "../chat/FilePreviewModal";
 import type { NavGroup } from "./MoreNavSection";
 
 /** Stable emoji-as-icon components keyed by emoji, so plugin nav items match the NavItem shape. */
@@ -193,6 +194,7 @@ export function Layout() {
       </div>
 
       <AppToolSidebar />
+      <FilePreviewModal />
 
       <SetupWizardModal
         open={setupModalOpen}

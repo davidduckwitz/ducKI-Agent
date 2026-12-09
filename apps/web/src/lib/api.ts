@@ -15,6 +15,20 @@ export type RefinedPlan = Plan;
 
 /** Mirrors packages/database/src/schema.ts's sessionChecklist table - one row per plan step
  *  per run, independent of the (paginated) chat message list. */
+/** Mirrors apps/server/src/lib/remote-access.ts RemoteAccessStatus. */
+export interface RemoteAccessStatus {
+  enabled: boolean;
+  httpsPort: number;
+  serverPort?: number;
+  webUi: boolean;
+  tailscale: { installed: boolean; running: boolean; backendState?: string; dnsName?: string; version?: string };
+  active: boolean;
+  conflict?: string;
+  url?: string;
+  enableUrl?: string;
+  error?: string;
+}
+
 export interface SessionChecklistItem {
   id: number;
   conversationId: number;
@@ -30,6 +44,23 @@ export interface SessionChecklistItem {
   attempts: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** File -> raw base64 (without the data: prefix), for the legacy JSON upload fallback. An empty
+ *  result means the browser could not encode it (very large files) - fail loudly instead of
+ *  uploading nothing. */
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const value = String(reader.result ?? "");
+      const base64 = value.includes(",") ? (value.split(",")[1] ?? "") : value;
+      if (!base64 && file.size > 0) reject(new Error(`${file.name}: Datei zu groß für diesen Server`));
+      else resolve(base64);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error(`${file.name}: konnte nicht gelesen werden`));
+    reader.readAsDataURL(file);
+  });
 }
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -544,6 +575,13 @@ export const api = {
     }>("/settings/database/test", { method: "POST", body: JSON.stringify(payload) }),
   },
 
+  remoteAccess: {
+    status: () => request<RemoteAccessStatus>("/remote-access"),
+    enable: (options: { httpsPort?: number; replace?: boolean } = {}) =>
+      request<RemoteAccessStatus>("/remote-access/enable", { method: "POST", body: JSON.stringify(options) }),
+    disable: () => request<RemoteAccessStatus>("/remote-access/disable", { method: "POST" }),
+  },
+
   components: {
     list: () => request<ComponentStatus[]>("/components"),
     install: (id: string) => request<{ started: boolean }>(`/components/${id}/install`, { method: "POST" }),
@@ -827,6 +865,15 @@ export const api = {
       request<{ path: string; size: number; isText: boolean; content?: string; contentBase64?: string }>(`/shared/read?path=${encodeURIComponent(path)}`),
     downloadUrl: (path: string) => `${getBaseUrl()}/shared/download?path=${encodeURIComponent(path)}`,
     viewUrl: (path: string) => `${getBaseUrl()}/shared/view?path=${encodeURIComponent(path)}`,
+    /** Path-based page URL for opening a file in a tab: CDN/inline scripts run and relative
+     *  assets (style.css next to index.html) resolve - see /shared/serve/* on the server. */
+    pageUrl: (path: string) =>
+      `${getAbsoluteApiBaseUrl()}/shared/serve/${path
+        .replaceAll("\\", "/")
+        .replace(/^\/+/, "")
+        .split("/")
+        .map((segment) => encodeURIComponent(segment))
+        .join("/")}`,
     writeFile: (path: string, content: string) =>
       request<{ written: boolean; path: string }>("/shared/write", {
         method: "POST",
@@ -837,6 +884,30 @@ export const api = {
         method: "POST",
         body: JSON.stringify(data),
       }),
+    /**
+     * Uploads a File as a raw streamed body (POST /shared/upload-stream) - no base64, no 50 MB
+     * JSON limit, so large videos work. A backend that predates that route (the web UI on the
+     * landing can talk to an older agent) answers 404; then this falls back to the base64
+     * /shared/upload, which still works for files up to ~37 MB.
+     */
+    uploadBlob: async (file: File, folder?: string): Promise<{ uploaded: boolean; path: string; size: number }> => {
+      const params = new URLSearchParams({ fileName: file.name });
+      if (folder) params.set("folder", folder);
+      const res = await fetch(`${getApiBaseUrl()}/shared/upload-stream?${params.toString()}`, {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      if (res.status === 404) {
+        const contentBase64 = await readFileAsBase64(file);
+        return api.shared.uploadFile({ fileName: file.name, contentBase64, folder });
+      }
+      if (!res.ok) {
+        const error = (await res.json().catch(() => ({ error: res.statusText }))) as { error?: string };
+        throw new Error(error.error ?? `HTTP ${res.status}`);
+      }
+      return ((await res.json()) as { data: { uploaded: boolean; path: string; size: number } }).data;
+    },
     moveFile: (fromPath: string, toPath: string) =>
       request<{ moved: boolean; fromPath: string; toPath: string }>("/shared/move", {
         method: "POST",
@@ -881,6 +952,11 @@ export const api = {
     reindex: () => request<{ reindexed: boolean; stats: unknown }>("/wiki/reindex", { method: "POST" }),
     approveEntry: (id: number) => request<{ approved: boolean; id: number; status: string }>(`/wiki/entries/${id}/approve`, { method: "POST" }),
     rejectEntry: (id: number) => request<{ rejected: boolean; id: number; status: string }>(`/wiki/entries/${id}/reject`, { method: "POST" }),
+    decideAgentNote: (sourceFile: string, decision: "approve" | "reject") =>
+      request<{ sourceFile: string; status: string }>("/wiki/notes/decision", {
+        method: "POST",
+        body: JSON.stringify({ sourceFile, decision }),
+      }),
     saveConfig: (payload: { enabled?: boolean; sourcePath?: string; autoMemory?: boolean; autoApprove?: boolean; maxFileSizeKb?: number; intervalMs?: number; chunkSizeChars?: number; chunkOverlapChars?: number }) =>
       request<{ saved: boolean }>("/wiki/config", {
         method: "PUT",
@@ -888,7 +964,7 @@ export const api = {
       }),
     graph: (options: { previews?: boolean } = {}) =>
       request<{
-        nodes: Array<{ id: string; title: string; status: string; tags: string[]; degree: number; kind?: "note" | "folder"; preview?: string }>;
+        nodes: Array<{ id: string; title: string; status: string; tags: string[]; degree: number; kind?: "note" | "folder"; preview?: string; updatedAt?: string }>;
         edges: Array<{ id: number | string; source: string; target: string; origin: "parsed" | "manual" | "folder"; resolved: boolean }>;
       }>(options.previews ? "/wiki/graph?previews=1" : "/wiki/graph"),
     createLink: (sourceFile: string, targetFile: string) =>

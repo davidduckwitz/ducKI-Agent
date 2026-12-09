@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
-import { Eye, ExternalLink, Globe, Trash2 } from "lucide-react";
+import { Eye, ExternalLink, FileText, Globe, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useUiStore } from "../../lib/uiStore";
 import { toastManager as toast } from "../../lib/toast";
@@ -69,7 +69,7 @@ export function FileLinkChip({ rawText, relPath }: { rawText: string; relPath: s
 
   const handleOpenInternalBrowser = () => {
     setOpen(false);
-    openBrowserUrl(api.shared.viewUrl(relPath));
+    openBrowserUrl(api.shared.pageUrl(relPath));
   };
 
   const handleShowFile = () => {
@@ -79,7 +79,7 @@ export function FileLinkChip({ rawText, relPath }: { rawText: string; relPath: s
 
   const handleOpen = () => {
     setOpen(false);
-    window.open(api.shared.viewUrl(relPath), "_blank", "noopener,noreferrer");
+    window.open(api.shared.pageUrl(relPath), "_blank", "noopener,noreferrer");
   };
 
   const handleDelete = () => {
@@ -110,6 +110,9 @@ export function FileLinkChip({ rawText, relPath }: { rawText: string; relPath: s
             onMouseEnter={cancelClose}
             onMouseLeave={scheduleClose}
           >
+            <button type="button" className={MENU_ITEM_CLASS} onClick={() => { setOpen(false); useUiStore.getState().openFilePreview(relPath); }}>
+              <FileText className="h-3.5 w-3.5" /> Vorschau
+            </button>
             <button type="button" className={MENU_ITEM_CLASS} onClick={handleOpenInternalBrowser}>
               <Globe className="h-3.5 w-3.5" /> Im internen Browser öffnen
             </button>

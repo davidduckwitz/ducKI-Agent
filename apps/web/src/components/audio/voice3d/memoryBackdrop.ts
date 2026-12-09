@@ -1,21 +1,21 @@
 import * as THREE from "three";
 import type { VoiceMemoryGraph } from "../voiceMemoryGraph";
 import type { SynapseScheduler } from "./synapseBolts";
-
-const STATUS_COLOR: Record<string, string> = {
-  approved: "#34d399",
-  candidate: "#fbbf24",
-  rejected: "#f87171",
-  error: "#f87171",
-  folder: "#a78bfa",
-};
-const ROOT_COLOR = "#fcd34d";
-const NOTE_COLOR = "#60a5fa";
+import type { VoiceBackdropColorMode } from "../../../hooks/useVoiceSettings";
+import { angleDelta, facingAngle, type ResolvedWikiFocus } from "./wikiFocus";
+import { clamp, nodeColor, OrbitControl, PITCH_MAX, PITCH_MIN } from "./graphInteraction";
 const CURVE_SEGMENTS = 12;
 const BOLT_SEGMENTS = 14;
 const FOV = 45;
 /** One full clockwise turn (seen from above) every ~2.5 minutes. */
 const SPIN_SPEED = (Math.PI * 2) / 150;
+/**
+ * A focused note is turned to the front but ~35° to the right of the centre: dead centre it
+ * would sit right behind the orb (the graph centre is anchored on it) and be hidden.
+ */
+const FOCUS_SIDE_OFFSET = 0.6;
+/** Default downward look onto the network (radians about x). */
+const BASE_TILT = 0.48;
 
 const DEPTH_GLSL = /* glsl */ `
   varying float vFade;
@@ -27,17 +27,20 @@ const NODE_VERTEX = /* glsl */ `
   ${DEPTH_GLSL}
   uniform float uPixelsPerUnit, uDistance, uTime;
   attribute vec3 aColor;
-  attribute float aSize, aFlash, aPhase;
+  attribute float aSize, aFlash, aPhase, aDim;
   varying vec3 vColor;
   varying float vFlash;
+  varying float vDim;
   void main() {
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
     float breathe = 1.0 + sin(uTime * 0.9 + aPhase) * 0.06;
-    gl_PointSize = aSize * breathe * (1.0 + aFlash * 0.9) * uPixelsPerUnit / -mv.z;
+    // Emphasised nodes (aDim > 1) grow a little, dimmed ones shrink.
+    gl_PointSize = aSize * breathe * (1.0 + aFlash * 0.9) * mix(0.7, 1.0, min(aDim, 1.0)) * (1.0 + max(aDim - 1.0, 0.0) * 0.6) * uPixelsPerUnit / -mv.z;
     vFade = depthFade(-mv.z, uDistance);
     vColor = aColor;
     vFlash = aFlash;
+    vDim = aDim;
   }
 `;
 
@@ -46,38 +49,44 @@ const NODE_FRAGMENT = /* glsl */ `
   varying vec3 vColor;
   varying float vFade;
   varying float vFlash;
+  varying float vDim;
   void main() {
     float r = length(gl_PointCoord * 2.0 - 1.0);
     if (r > 1.0) discard;
     float core = smoothstep(0.32, 0.12, r);
     float glow = exp(-r * r * 7.0) * 0.55;
     vec3 color = mix(vColor, vec3(1.0), core * 0.55 + vFlash * 0.5);
-    gl_FragColor = vec4(color, (core + glow) * vFade * uDim * (0.75 + vFlash * 0.6));
+    float fade = max(vFade, step(1.01, vDim) * 0.85);
+    gl_FragColor = vec4(color, (core + glow) * fade * uDim * min(vDim, 1.4) * (0.75 + vFlash * 0.6));
   }
 `;
 
 const EDGE_VERTEX = /* glsl */ `
   ${DEPTH_GLSL}
   uniform float uDistance;
-  attribute float aT, aDirect;
-  varying float vT, vDirect;
+  attribute float aT, aDirect, aDim;
+  varying float vT, vDirect, vDim;
   void main() {
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
     vFade = depthFade(-mv.z, uDistance);
     vT = aT;
     vDirect = aDirect;
+    vDim = aDim;
   }
 `;
 
 const EDGE_FRAGMENT = /* glsl */ `
   uniform float uDim, uEnergy;
   varying float vFade;
-  varying float vT, vDirect;
+  varying float vT, vDirect, vDim;
   void main() {
     vec3 color = mix(vec3(0.51, 0.55, 0.97), vec3(0.49, 0.83, 0.99), vT);
-    float alpha = mix(0.24, 0.42, vDirect) * (1.0 + uEnergy * 0.6);
-    gl_FragColor = vec4(color, alpha * vFade * uDim);
+    // vDim > 1: a link of the hovered/selected note - brighter and tinted amber.
+    float hot = clamp(vDim - 1.0, 0.0, 1.0);
+    color = mix(color, vec3(0.99, 0.83, 0.45), hot * 0.7);
+    float alpha = mix(0.24, 0.42, vDirect) * (1.0 + uEnergy * 0.6) * (1.0 + hot * 1.6);
+    gl_FragColor = vec4(color, alpha * max(vFade, hot * 0.8) * uDim * min(vDim, 1.0 + hot));
   }
 `;
 
@@ -151,10 +160,27 @@ export class MemoryBackdrop {
   private readonly boltGlow: THREE.Points;
   private readonly boltCapacity: number;
   private readonly tmp = new THREE.Vector3();
+  /** Current spin angle - integrated per frame so the graph can be steered to a note and back. */
+  private angle = 0;
+  private lastSeconds: number | null = null;
+  private focus: ResolvedWikiFocus | null = null;
+  private focusGlow = new Float32Array(0);
+  /** The user's drag/zoom/fling state; the stage feeds pointer input into it. */
+  readonly orbit = new OrbitControl();
+  /** Free-spin multiplier (speed setting), 0 = paused. */
+  speedFactor = 1;
+  private colorMode: VoiceBackdropColorMode = "status";
+  private colorAttribute: THREE.BufferAttribute | null = null;
+  private nodeDimAttribute: THREE.BufferAttribute | null = null;
+  private edgeDimAttribute: THREE.BufferAttribute | null = null;
+  /** Node the user asked to fly to (double click, search) - wins over the agent's focus. */
+  private flyIndex: number | null = null;
+  private baseDistance = 4;
+  private emphasisGlow = new Float32Array(0);
 
   constructor(maxDischarges: number) {
     this.camera.position.set(0, 0, 4);
-    this.tilt.rotation.x = 0.48;
+    this.tilt.rotation.x = BASE_TILT;
     this.tilt.add(this.spin);
     this.scene.add(this.tilt);
     this.dust = this.createDust();
@@ -215,8 +241,13 @@ export class MemoryBackdrop {
       object.geometry.dispose();
       (object.material as THREE.Material).dispose();
     }
-    this.nodes = this.edges = this.flashAttribute = null;
+    this.nodes = this.edges = this.flashAttribute = this.colorAttribute = this.nodeDimAttribute = this.edgeDimAttribute = null;
     this.graph = graph;
+    // Node indices change with the graph - the stage re-resolves its focus afterwards.
+    this.focus = null;
+    this.flyIndex = null;
+    this.focusGlow = new Float32Array(graph?.nodes.length ?? 0);
+    this.emphasisGlow = new Float32Array(graph?.nodes.length ?? 0);
     if (!graph) return;
 
     const count = graph.nodes.length;
@@ -224,17 +255,21 @@ export class MemoryBackdrop {
     const sizes = new Float32Array(count), phases = new Float32Array(count);
     const color = new THREE.Color();
     const maxDegree = Math.max(1, ...graph.nodes.map((node) => node.degree));
+    const now = Date.now();
     graph.nodes.forEach((node, i) => {
       positions.set([node.x, node.y, node.z], i * 3);
       const root = i === graph.rootIndex;
-      color.set(root ? ROOT_COLOR : STATUS_COLOR[node.kind === "folder" ? "folder" : node.status] ?? NOTE_COLOR);
+      color.set(nodeColor(graph, i, this.colorMode, now));
       colors.set([color.r, color.g, color.b], i * 3);
       sizes[i] = root ? 0.42 : 0.09 + 0.1 * Math.sqrt(node.degree / maxDegree);
       phases[i] = node.phase;
     });
     const nodeGeometry = new THREE.BufferGeometry();
     nodeGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    nodeGeometry.setAttribute("aColor", new THREE.BufferAttribute(colors, 3));
+    this.colorAttribute = new THREE.BufferAttribute(colors, 3);
+    nodeGeometry.setAttribute("aColor", this.colorAttribute);
+    this.nodeDimAttribute = new THREE.BufferAttribute(new Float32Array(count).fill(1), 1).setUsage(THREE.DynamicDrawUsage);
+    nodeGeometry.setAttribute("aDim", this.nodeDimAttribute);
     nodeGeometry.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
     nodeGeometry.setAttribute("aPhase", new THREE.BufferAttribute(phases, 1));
     this.flashAttribute = new THREE.BufferAttribute(new Float32Array(count), 1).setUsage(THREE.DynamicDrawUsage);
@@ -271,6 +306,8 @@ export class MemoryBackdrop {
     edgeGeometry.setAttribute("position", new THREE.BufferAttribute(edgePositions, 3));
     edgeGeometry.setAttribute("aT", new THREE.BufferAttribute(edgeT, 1));
     edgeGeometry.setAttribute("aDirect", new THREE.BufferAttribute(edgeDirect, 1));
+    this.edgeDimAttribute = new THREE.BufferAttribute(new Float32Array(edgeDirect.length).fill(1), 1).setUsage(THREE.DynamicDrawUsage);
+    edgeGeometry.setAttribute("aDim", this.edgeDimAttribute);
     this.edges = new THREE.LineSegments(edgeGeometry, this.material(EDGE_VERTEX, EDGE_FRAGMENT));
     this.edges.renderOrder = 1;
     for (const object of [this.edges, this.nodes]) { object.frustumCulled = false; this.spin.add(object); }
@@ -315,24 +352,147 @@ export class MemoryBackdrop {
     // The ~1.2 radius graph deliberately overfills the narrower screen axis a little: it is
     // a backdrop spanning the whole tab, not a framed diagram (portrait phones zoom out).
     const distance = THREE.MathUtils.clamp(0.95 / (Math.tan(halfFov) * Math.min(1, this.camera.aspect)), 2.7, 6.5);
-    this.camera.position.z = distance;
+    this.baseDistance = distance;
+    this.applyZoom();
     this.camera.updateProjectionMatrix();
+  }
+
+  /**
+   * Steers the network to what the agent is looking up in the wiki: the first index turns
+   * to face the camera, all indices glow (pulsing while still searching). null resumes the
+   * free spin from wherever the graph currently stands.
+   */
+  setFocus(focus: ResolvedWikiFocus | null): void {
+    const count = this.graph?.nodes.length ?? 0;
+    this.focus = focus && focus.indices.some((index) => index < count)
+      ? { phase: focus.phase, indices: focus.indices.filter((index) => index < count) }
+      : null;
+  }
+
+  get focusedIndices(): number[] { return this.focus?.indices ?? []; }
+
+  private applyZoom(): void {
+    const distance = this.baseDistance / this.orbit.zoom;
+    this.camera.position.z = distance;
     this.common.uDistance.value = distance;
+  }
+
+  /** Recolours the nodes (status / top folder / age) without rebuilding the graph. */
+  setColorMode(mode: VoiceBackdropColorMode): void {
+    this.colorMode = mode;
+    const graph = this.graph, attribute = this.colorAttribute;
+    if (!graph || !attribute) return;
+    const color = new THREE.Color(), now = Date.now();
+    graph.nodes.forEach((_, i) => {
+      color.set(nodeColor(graph, i, mode, now));
+      attribute.setXYZ(i, color.r, color.g, color.b);
+    });
+    attribute.needsUpdate = true;
+  }
+
+  /**
+   * Dims what is not of interest: `visible` (filter / search / folder) keeps those nodes
+   * lit and fades the rest; `center` + `members` (hover / selection) additionally lifts a
+   * note and its neighbours and makes their links glow. null/empty restores everything.
+   */
+  setEmphasis(state: { visible: Set<number> | null; center: number | null; members: Set<number> | null }): void {
+    const graph = this.graph, nodeDim = this.nodeDimAttribute, edgeDim = this.edgeDimAttribute;
+    if (!graph || !nodeDim || !edgeDim) return;
+    const nodeValues = nodeDim.array as Float32Array, edgeValues = edgeDim.array as Float32Array;
+    const { visible, center, members } = state;
+    this.emphasisGlow.fill(0);
+    for (let i = 0; i < nodeValues.length; i++) {
+      let dim = visible && !visible.has(i) ? 0.12 : 1;
+      if (members) dim = members.has(i) ? 1.25 : Math.min(dim, 0.3);
+      if (i === center) dim = 1.5;
+      nodeValues[i] = dim;
+    }
+    if (center !== null && center < this.emphasisGlow.length) this.emphasisGlow[center] = 0.55;
+    const perEdge = CURVE_SEGMENTS * 2;
+    graph.edges.forEach((edge, e) => {
+      let dim = Math.min(nodeValues[edge.source]!, nodeValues[edge.target]!, 1);
+      if (center !== null && (edge.source === center || edge.target === center)) dim = 2;
+      else if (members && members.has(edge.source) && members.has(edge.target)) dim = 1;
+      edgeValues.fill(dim, e * perEdge, (e + 1) * perEdge);
+    });
+    nodeDim.needsUpdate = true;
+    edgeDim.needsUpdate = true;
+  }
+
+  /** Drag step from the pointer: turns the graph immediately and cancels a fly-to. */
+  addYaw(delta: number): void {
+    this.angle += delta;
+    this.flyIndex = null;
+  }
+
+  /** Turns a note to the front and zooms in on it (double click / search). */
+  flyTo(index: number | null, zoom = 1.6): void {
+    const count = this.graph?.nodes.length ?? 0;
+    this.flyIndex = index !== null && index < count ? index : null;
+    if (this.flyIndex !== null) this.orbit.setZoom(Math.max(this.orbit.zoomTarget, zoom), performance.now());
+  }
+
+  /** Back to the default view: no pitch, no zoom, free spin. */
+  resetView(): void {
+    this.flyIndex = null;
+    this.orbit.reset(performance.now());
   }
 
   update(seconds: number, reduced: boolean, energy: number, scheduler: SynapseScheduler | null, now: number, heightDevicePx: number): void {
     const t = reduced ? seconds * 0.4 : seconds;
-    this.spin.rotation.y = -t * SPIN_SPEED;
+    const dt = this.lastSeconds === null ? 0 : THREE.MathUtils.clamp(seconds - this.lastSeconds, 0, 0.1);
+    this.lastSeconds = seconds;
+    const orbit = this.orbit;
+    this.angle += orbit.step(dt, reduced);
+    this.applyZoom();
+    // Who steers: the user's fly-to first, then the agent's wiki lookup - but only once
+    // the user has left the view alone for a moment - else the free spin.
+    const steer = this.flyIndex ?? (this.focus && !orbit.recentlyUsed(now) ? this.focus.indices[0]! : null);
+    const target = steer !== null ? this.graph?.nodes[steer] : undefined;
+    if (target && !orbit.dragging) {
+      const userFly = this.flyIndex !== null;
+      // The user's own fly-to sits closer to the centre: zoomed in, the agent's wider offset
+      // could push the note off screen.
+      const goal = facingAngle(target.x, target.z) + (userFly ? FOCUS_SIDE_OFFSET * 0.5 : FOCUS_SIDE_OFFSET);
+      const ease = reduced ? 1 : 1 - Math.exp(-dt * 2.4);
+      // Reduced motion: jump straight to the note instead of animating the turn.
+      this.angle += angleDelta(this.angle, goal) * ease;
+      if (userFly) {
+        // Also tilt so the note comes to the vertical middle (y' = 0 after the x-rotation).
+        const goalPitch = clamp(Math.atan2(target.y, Math.hypot(target.x, target.z)) - BASE_TILT, PITCH_MIN, PITCH_MAX);
+        orbit.pitch += (goalPitch - orbit.pitch) * ease;
+      }
+    } else if (!orbit.recentlyUsed(now, 2500)) {
+      this.angle -= dt * SPIN_SPEED * this.speedFactor * (reduced ? 0.4 : 1);
+    }
+    this.spin.rotation.y = this.angle;
+    this.tilt.rotation.x = BASE_TILT + orbit.pitch;
     this.tilt.rotation.z = Math.sin(t * 0.05) * 0.04;
     this.dust.rotation.y = -t * SPIN_SPEED * 0.35;
     this.common.uTime.value = t;
     this.common.uEnergy.value = energy;
     this.common.uPixelsPerUnit.value = heightDevicePx / (2 * Math.tan(THREE.MathUtils.degToRad(FOV / 2)));
-    if (this.flashAttribute && scheduler) {
-      (this.flashAttribute.array as Float32Array).set(scheduler.flash.subarray(0, this.flashAttribute.count));
+    this.writeFocusGlow(seconds, reduced);
+    if (this.flashAttribute) {
+      const flash = this.flashAttribute.array as Float32Array;
+      if (scheduler) flash.set(scheduler.flash.subarray(0, this.flashAttribute.count));
+      else flash.fill(0);
+      for (let i = 0; i < flash.length; i++) flash[i] = Math.max(flash[i]!, this.focusGlow[i] ?? 0, this.emphasisGlow[i] ?? 0);
       this.flashAttribute.needsUpdate = true;
     }
     this.writeDischarges(scheduler, now);
+  }
+
+  private writeFocusGlow(seconds: number, reduced: boolean): void {
+    this.focusGlow.fill(0);
+    if (!this.focus) return;
+    const pulse = reduced ? 0.5 : 0.5 + 0.5 * Math.sin(seconds * (this.focus.phase === "searching" ? 6 : 2.2));
+    this.focus.indices.forEach((index, rank) => {
+      if (index >= this.focusGlow.length) return;
+      this.focusGlow[index] = this.focus!.phase === "searching"
+        ? (rank === 0 ? 0.35 + 0.45 * pulse : 0)
+        : (rank === 0 ? 0.85 + 0.15 * pulse : 0.5 + 0.2 * pulse);
+    });
   }
 
   private writeDischarges(scheduler: SynapseScheduler | null, now: number): void {

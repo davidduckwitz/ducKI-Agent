@@ -86,6 +86,32 @@ export class SynapseScheduler {
     while (this.pulseCarry >= 1) { this.pulseCarry -= 1; this.fire("pulse", this.pickStart(), now, 0); }
   }
 
+  /**
+   * A bolt that ends AT `target` (arriving from one of its neighbours) - used to point at
+   * a wiki note the agent is looking up. No-op for an unlinked note.
+   */
+  strike(target: number, now: number, source?: number): void {
+    if (this.discharges.length >= this.maxDischarges) return;
+    const options = this.graph.incident[target] ?? [];
+    if (!options.length) {
+      this.flash[target] = 1;
+      return;
+    }
+    // Prefer the link coming from `source` (e.g. the selected note out to its neighbours).
+    const direct = source === undefined ? undefined : options.find((edge) => {
+      const e = this.graph.edges[edge]!;
+      return (e.source === source && e.target === target) || (e.target === source && e.source === target);
+    });
+    const edgeIndex = direct ?? options[Math.floor(this.random() * options.length)]!;
+    const edge = this.graph.edges[edgeIndex]!;
+    const from = edge.source === target ? edge.target : edge.source;
+    const travel = 140 + this.random() * 120;
+    this.discharges.push({
+      kind: "bolt", edge: edgeIndex, from, to: target, born: now, travel,
+      life: travel + BOLT_FADE_MS, seed: this.random() * 1000, generation: MAX_GENERATION, arrived: false,
+    });
+  }
+
   /** index.md is the most frequent origin; otherwise a random link end, i.e. degree-weighted. */
   private pickStart(): number {
     if (this.random() < 0.4 && this.graph.incident[this.graph.rootIndex]?.length) return this.graph.rootIndex;

@@ -1,3 +1,5 @@
+// Must stay the first import - see apiFetchRewriteInstall.ts.
+import "./lib/apiFetchRewriteInstall";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -5,12 +7,8 @@ import App from "./App";
 import { I18nProvider } from "./lib/i18n";
 import { ThemeProvider } from "./components/theme/ThemeProvider";
 import { Toaster } from "./components/ui/sonner";
-import { installApiFetchRewrite } from "./lib/apiFetchRewrite";
+import { appBasePath, isDesktopApp } from "./lib/backendUrl";
 import "./index.css";
-
-// Route every "/api/..." request through the configured backend base (local or
-// remote) before anything renders. No-op in local browser mode.
-installApiFetchRewrite();
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -45,3 +43,12 @@ ReactDOM.createRoot(root).render(
 );
 
 window.requestAnimationFrame(hideInitialLoader);
+
+// Installable as a home-screen app when served by the agent itself (phone via Tailscale -
+// Settings -> Fernzugriff). Not in the desktop window, and not in dev (Vite serves no sw.js
+// caching semantics worth testing there).
+if (import.meta.env.PROD && "serviceWorker" in navigator && window.isSecureContext && !isDesktopApp()) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register(`${appBasePath()}/sw.js`).catch(() => { /* installability only - never fatal */ });
+  });
+}

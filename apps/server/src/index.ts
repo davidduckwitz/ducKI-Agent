@@ -101,6 +101,8 @@ import { botsRouter } from "./routes/bots.js";
 import { botChatsRouter } from "./routes/bot-chats.js";
 import { pendingWritesRouter } from "./routes/pending-writes.js";
 import { projectSkillsRouter } from "./routes/project-skills.js";
+import { registerWebUi } from "./lib/web-ui.js";
+import { remoteAccessRouter, reconcileRemoteAccess } from "./routes/remote-access.js";
 import { BackgroundReviewFork } from "./lib/background-review.js";
 import { projectSkills } from "./lib/project-skills-service.js";
 import { createSessionSearchTool } from "./lib/session-search-tool.js";
@@ -399,6 +401,7 @@ function registerRoutes(app: express.Express, database: DatabaseService): void {
 	app.use("/api/screenshots", screenshotRouter);
 	app.use("/api/wiki", wikiRouter);
 	app.use("/api/wakeword", wakewordRouter);
+	app.use("/api/remote-access", remoteAccessRouter);
 }
 
 async function bootstrap(): Promise<void> {
@@ -830,12 +833,21 @@ async function bootstrap(): Promise<void> {
 		res.sendFile(new URL("./public/health-dashboard.html", import.meta.url).pathname);
 	});
 
+	// The web UI itself (phones via Tailscale, a browser on this PC). After every API route so
+	// its SPA fallback can never shadow one.
+	const webUiDir = registerWebUi(app);
+	if (webUiDir) logger.info("Serving web UI", { dir: webUiDir });
+
 	app.use(errorHandler);
 
 	const port = Number.parseInt(process.env["PORT"] ?? "3001", 10);
 	const host = process.env["HOST"] ?? "127.0.0.1";
 
 	await listenWithRetry(httpServer, host, port);
+	app.locals["serverPort"] = port;
+	// Remote access was switched on earlier: point `tailscale serve` at this run's port again
+	// (the desktop shell may have picked another free port). Never blocks or fails the start.
+	void reconcileRemoteAccess(db, port).catch((error) => logger.warn("Remote access reconcile failed", { error: String(error) }));
 
 	logger.info("Server started", {
 		apiUrl: `http://${host}:${port}`,
@@ -911,9 +923,16 @@ async function bootstrap(): Promise<void> {
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
-bootstrap().catch((error) => {
-	logger.error("Failed to start server", {
-		error: error instanceof Error ? error.message : String(error),
+// The desktop build bundles the browser tool into this file, and the tool forks its worker from
+// its own module path - i.e. THIS file, with --browser-worker. Without this guard the worker
+// booted a second full server (DB, plugins, TTS autostart, cron), failed to bind the port that
+// the real server holds, and exited after the listen retries (~5 s), taking every browser
+// session with it: the sidebar preview died on the first click or scroll after that.
+if (!process.argv.includes("--browser-worker")) {
+	bootstrap().catch((error) => {
+		logger.error("Failed to start server", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		process.exit(1);
 	});
-	process.exit(1);
-});
+}

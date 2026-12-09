@@ -69,3 +69,31 @@ describe("plugin settings store", () => {
     await expect(setPluginSetting(plugin, "nope", "x", specs)).rejects.toThrow();
   });
 });
+
+describe("host-provided defaults (DUCKI_PLUGIN_DEFAULTS)", () => {
+  const plugin = "host-defaults-test";
+  afterAll(() => { delete process.env.DUCKI_PLUGIN_DEFAULTS; });
+
+  it("fills unset settings and secrets, masked in the API view", async () => {
+    process.env.DUCKI_PLUGIN_DEFAULTS = JSON.stringify({ [plugin]: { region: "supervisor", api_token: "sup-token" } });
+    expect(await getPluginSettings(plugin, specs)).toEqual({ region: "supervisor", max_items: 10, api_token: "***" });
+    const runtime = await getPluginRuntimeConfig(plugin, specs);
+    expect(runtime.settings.region).toBe("supervisor");
+    expect(runtime.secrets.api_token).toBe("sup-token");
+  });
+
+  it("never beats a value the user stored", async () => {
+    await setPluginSetting(plugin, "region", "mine", specs);
+    await setPluginSetting(plugin, "api_token", "my-token", specs);
+    const runtime = await getPluginRuntimeConfig(plugin, specs);
+    expect(runtime.settings.region).toBe("mine");
+    expect(runtime.secrets.api_token).toBe("my-token");
+  });
+
+  it("ignores malformed JSON", async () => {
+    process.env.DUCKI_PLUGIN_DEFAULTS = "{not json";
+    const runtime = await getPluginRuntimeConfig("host-defaults-other", specs);
+    expect(runtime.settings.region).toBe("eu");
+    expect(runtime.secrets.api_token).toBeUndefined();
+  });
+});

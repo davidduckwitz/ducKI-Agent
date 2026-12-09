@@ -1,7 +1,7 @@
 import { isReasoningEffort, type ReasoningEffort } from "@ducki/shared";
 import { randomUUID } from "crypto";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import type { Server as SocketIOServer } from "socket.io";
 import type { Agent, AgentRunEvent } from "@ducki/agent";
 import type { DatabaseService } from "@ducki/database";
@@ -24,10 +24,21 @@ import {
 } from "@ducki/agent";
 import { shouldRetryAgentRun } from "../lib/agent-retry.js";
 import { deriveConversationTitle } from "../lib/conversation-title.js";
+import { splitClientTurnInstructions } from "../lib/client-turn-instructions.js";
 import { getScreenshotStorageManager } from "../lib/screenshot-storage.js";
-import { browserTool, shellTool, CODING_WORKSPACE_ROOT } from "@ducki/tools";
+import { browserTool, shellTool, CODING_WORKSPACE_ROOT, SHARED_WORKSPACE_ROOT } from "@ducki/tools";
 import { wrapTools } from "../lib/tool-wrapper.js";
 import { createScreenShareSession } from "../lib/screen-share.js";
+
+/** Shared-workspace-relative form of a tool's file path (for /api/shared/read in the UI), or undefined. */
+function toSharedWorkspacePath(path: unknown): string | undefined {
+  if (typeof path !== "string" || !path.trim()) return undefined;
+  const abs = resolve(SHARED_WORKSPACE_ROOT, path);
+  const norm = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
+  if (!norm(abs).startsWith(norm(SHARED_WORKSPACE_ROOT + sep))) return undefined;
+  return relative(SHARED_WORKSPACE_ROOT, abs).replaceAll("\\", "/");
+}
+
 
 /**
  * Coding-area chats prepend a "[CODING_CONTEXT]\nproject=<slug>\n…" block to every
@@ -307,6 +318,8 @@ export function setupWebSocket(
       provider?: string;
       model?: string;
       reasoningEffort?: ReasoningEffort;
+      /** Client instructions for this turn only (voice answer format) - see client-turn-instructions.ts. */
+      turnInstructions?: string;
     }) => {
       let registryRunId: string | undefined;
       const runAgents: Agent[] = [];
@@ -337,6 +350,12 @@ export function setupWebSocket(
           }
           processedChatMessageKeys.set(dedupKey, Date.now());
         }
+
+        // Keep client instructions out of the user's text: it is persisted, titled, judged by
+        // reflection/verify and shown back - the instructions only belong in the system prompt.
+        const splitTurn = splitClientTurnInstructions(data.message, data.turnInstructions);
+        data.message = splitTurn.message;
+        const turnInstructions = splitTurn.turnInstructions;
 
         // Determine the conversation directly via the database instead of spinning up a
         // throwaway Agent instance just to call startConversation()/loadConversation() -
@@ -459,6 +478,7 @@ export function setupWebSocket(
           agentMode: requestedAgentMode,
           visionOnly: data.visionOnly,
           localMessageId: data.localMessageId,
+          ...(turnInstructions ? { turnInstructions } : {}),
           onChunk: (chunk: string) => {
             attemptProducedOutput = true;
             emitToConversation(resolvedConversationId, "chat:chunk", { content: chunk, conversationId: resolvedConversationId });
@@ -573,6 +593,9 @@ export function setupWebSocket(
                     error: (event.data as any)?.error,
                     summary: (event.data as any)?.summary,
                     disposition: (event.data as any)?.disposition,
+                    path: (event.data as any)?.path,
+                    details: (event.data as any)?.details,
+                    sharedPath: toSharedWorkspacePath((event.data as any)?.path ?? (event.data as any)?.details?.path),
                   },
                 });
               }

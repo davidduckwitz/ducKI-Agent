@@ -191,6 +191,20 @@ async function stopStream(sessionId: string, force = false, viewerId = "legacy")
   return true;
 }
 
+/**
+ * True when an agent's close request should be skipped because someone in the UI is watching
+ * this session live (sidebar Browser tab / voice workspace following the agent). The agent
+ * routinely verifies a page with screenshot_url close=true, which made the preview the user was
+ * looking at vanish a few seconds after it appeared. A close the user issues still closes.
+ */
+function keepOpenForViewer(sessionId: string, input: Record<string, unknown>): boolean {
+  if (input["actor"] === "user") return false;
+  return (activeStreams.get(sessionId)?.consumers.size ?? 0) > 0;
+}
+
+const KEPT_OPEN_NOTE =
+  "Session left open: the user is watching it live in the UI. No need to close it - it is reused next time.";
+
 async function startStream(
   sessionId: string,
   session: BrowserSession,
@@ -1185,6 +1199,10 @@ export const browserTool: ToolExecutor = {
           error: result.error,
           url: String((result.data as Record<string, unknown> | undefined)?.["url"] ?? (result.data as Record<string, unknown> | undefined)?.["currentUrl"] ?? ""),
           title: String((result.data as Record<string, unknown> | undefined)?.["title"] ?? ""),
+          // An agent close the worker skipped because the user is watching (keepOpenForViewer):
+          // the UI must not drop the session from its list.
+          ...((action === "close" || input["close"] === true || input["close"] === "true") &&
+            (result.data as Record<string, unknown> | undefined)?.["closed"] === false ? { keptOpen: true } : {}),
           timestamp: new Date().toISOString(),
         });
       }
@@ -1826,7 +1844,9 @@ export async function executeInWorker(input: Record<string, unknown>): Promise<T
         const viewport = session.page.viewport() || { width: 1440, height: 1024 };
         const title = await session.page.title().catch(() => "");
 
-        const shouldClose = input["close"] === true || input["close"] === "true";
+        const closeRequested = input["close"] === true || input["close"] === "true";
+        const keptOpen = closeRequested && keepOpenForViewer(sessionId, input);
+        const shouldClose = closeRequested && !keptOpen;
         if (shouldClose) {
           await stopStream(sessionId, true);
           await session.browser.close();
@@ -1839,6 +1859,7 @@ export async function executeInWorker(input: Record<string, unknown>): Promise<T
           url: session.page.url(),
           title,
           closed: shouldClose,
+          ...(keptOpen ? { note: KEPT_OPEN_NOTE } : {}),
           bytes: buffer.byteLength,
           screenshot: Buffer.from(buffer).toString("base64"),
           metadata: {
@@ -2111,6 +2132,9 @@ export async function executeInWorker(input: Record<string, unknown>): Promise<T
         if (!sessionId) return fail("sessionId is required");
         const session = sessions.get(sessionId);
         if (!session) return fail(`Browser session '${sessionId}' not found`);
+        if (keepOpenForViewer(sessionId, input)) {
+          return ok({ closed: false, sessionId, note: KEPT_OPEN_NOTE });
+        }
         await stopStream(sessionId, true);
         await session.browser.close();
         sessions.delete(sessionId);

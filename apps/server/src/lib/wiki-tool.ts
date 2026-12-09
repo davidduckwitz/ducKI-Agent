@@ -6,6 +6,17 @@ function ok(data: unknown): ToolResult {
   return { success: true, data };
 }
 
+/** Distinct note files (chunk suffix stripped), best first, capped - for the voice backdrop. */
+function noteFiles(paths: Array<string | undefined>): string[] {
+  const out: string[] = [];
+  for (const path of paths) {
+    const file = path?.split("#chunk-")[0];
+    if (file && !out.includes(file)) out.push(file);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
 function fail(error: string): ToolResult {
   return { success: false, data: null, error };
 }
@@ -30,18 +41,18 @@ export function createWikiTool(
   return {
     name: "wiki",
     description:
-      "Search the internal LLM wiki (knowledge base) for existing project knowledge, conventions, docs and previously learned facts. Use this BEFORE answering from general knowledge whenever the question touches internal or project-specific information.",
+      "Search the internal LLM wiki (knowledge base) for existing project knowledge, conventions, docs and previously learned facts. Use this BEFORE answering from general knowledge whenever the question touches internal or project-specific information. Also store durable, reusable knowledge learned in a session (decisions, how-tos, fixes, user preferences) with action=create - search first and use action=update instead of creating duplicates.",
     definition: {
       name: "wiki",
-      description: "Search and inspect the internal LLM wiki knowledge base.",
+      description: "Search, inspect and write the internal LLM wiki knowledge base.",
       parameters: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["search", "get", "status", "links", "expand"],
+            enum: ["search", "get", "status", "links", "expand", "create", "update"],
             description:
-              "search=find entries by query, get=read one entry in full, status=service state, links=list incoming/outgoing wikilinks for a source file (needs sourceFile), expand=spreading-activation traversal of the link graph from a query or seedIds (deeper, bounded neighborhood lookup - use after search, not instead of it)",
+              "create=store a new markdown note (title+content; header/frontmatter is generated for you - do NOT write frontmatter), update=rewrite an existing note with the same title (content starting with '+' appends instead), search=find entries by query, get=read one entry in full, status=service state, links=list incoming/outgoing wikilinks for a source file (needs sourceFile), expand=spreading-activation traversal of the link graph from a query or seedIds (deeper, bounded neighborhood lookup - use after search, not instead of it)",
           },
           query: { type: "string", description: "Search query (required for action=search; also usable as the seed for action=expand)" },
           id: { type: "number", description: "Numeric entry id for action=get (alternative to sourceFile)" },
@@ -57,6 +68,16 @@ export function createWikiTool(
           maxHops: { type: "number", description: "action=expand only: max hops to traverse (default 2, hard cap 3)" },
           maxNodes: { type: "number", description: "action=expand only: max nodes to return (default 12, hard cap 25)" },
           limit: { type: "number", description: "Max results for search (default 5)" },
+          title: { type: "string", description: "create/update: note title (becomes the filename and the H1)" },
+          content: {
+            type: "string",
+            description: "create/update: markdown body - structured with ## headings, lists, code blocks; link other notes as [[Title]]. No frontmatter.",
+          },
+          folder: { type: "string", description: "create/update: optional subfolder, e.g. 'projekte/ducki' or 'howto'" },
+          tags: { type: "array", items: { type: "string" }, description: "create/update: 2-6 lowercase topic tags" },
+          aliases: { type: "array", items: { type: "string" }, description: "create/update: alternative names for linking" },
+          related: { type: "array", items: { type: "string" }, description: "create/update: titles of related notes, appended as [[wikilinks]]" },
+          summary: { type: "string", description: "create/update: one-sentence summary for the index" },
           includeCandidates: {
             type: "boolean",
             description: "Also return unmoderated 'candidate' entries. Mark them as preliminary when used.",
@@ -72,6 +93,29 @@ export function createWikiTool(
       const action = String(input["action"] ?? "search").toLowerCase();
 
       try {
+        if (action === "create" || action === "update") {
+          const list = (key: string) => (Array.isArray(input[key]) ? (input[key] as unknown[]).map(String) : undefined);
+          const result = await wiki.writeAgentNote(
+            {
+              title: String(input["title"] ?? ""),
+              content: String(input["content"] ?? ""),
+              folder: typeof input["folder"] === "string" ? input["folder"] : undefined,
+              tags: list("tags"),
+              aliases: list("aliases"),
+              related: list("related"),
+              summary: typeof input["summary"] === "string" ? input["summary"] : undefined,
+            },
+            action
+          );
+          return ok({
+            ...result,
+            wikiNote: true,
+            note: result.indexed
+              ? "Saved. The user can reject it within 10 seconds; otherwise it is approved automatically."
+              : "Saved as file, but the wiki indexer is disabled (WIKI_ENABLED=false) - the note is not searchable until it is enabled.",
+          });
+        }
+
         if (action === "status") {
           return ok(wiki.getStats());
         }
@@ -92,6 +136,7 @@ export function createWikiTool(
 
           return ok({
             sourceFile,
+            matchedFiles: noteFiles([sourceFile, ...outgoing.map((l) => l.targetFile ?? undefined), ...incoming.map((l) => l.sourceFile)]),
             folder: folderPath,
             outgoing: outgoing.map((l) => ({ id: l.id, targetRaw: l.targetRaw, targetFile: l.targetFile, origin: l.origin })),
             incoming: incoming.map((l) => ({ id: l.id, sourceFile: l.sourceFile, origin: l.origin })),
@@ -119,6 +164,7 @@ export function createWikiTool(
             });
           }
           return ok({
+            matchedFiles: noteFiles(nodes.map((n) => n.id)),
             nodes: nodes.map((n) => ({
               id: n.id,
               title: n.title,
@@ -145,6 +191,7 @@ export function createWikiTool(
             if (chunks.length === 0) return fail(`Wiki note '${sourceFile}' not found`);
             return ok({
               sourceFile,
+              matchedFiles: [sourceFile],
               title: chunks[0]?.title.replace(/\s*\(chunk \d+\/\d+\)$/, ""),
               status: chunks[0]?.status,
               content: chunks.map((c) => c.content).join("\n\n"),
@@ -159,6 +206,7 @@ export function createWikiTool(
           if (!entry) return fail(`Wiki entry ${id} not found`);
           return ok({
             id: entry.id,
+            matchedFiles: noteFiles([entry.sourcePath]),
             title: entry.title,
             sourcePath: entry.sourcePath,
             status: entry.status,
@@ -189,6 +237,7 @@ export function createWikiTool(
         return ok({
           query,
           count: results.length,
+          matchedFiles: noteFiles(results.map((entry) => entry.sourcePath)),
           results: results.map((entry) => ({
             id: entry.id,
             title: entry.title,

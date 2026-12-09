@@ -8,6 +8,10 @@ export type AgentVoiceReplyStyle = "adapt" | "unchanged";
 export type WakeWordProvider = "openwakeword" | "porcupine";
 /** What the 3D wiki backdrop of the voice tab writes next to its nodes. */
 export type VoiceBackdropLabels = "none" | "titles" | "titles-notes";
+/** Free-spin speed of the voice backdrop graph. */
+export type VoiceBackdropSpeed = "pause" | "slow" | "normal" | "fast";
+/** What the backdrop node colours encode. */
+export type VoiceBackdropColorMode = "status" | "folder" | "age";
 
 export interface VoiceSettings {
   // STT Settings
@@ -57,6 +61,8 @@ export interface VoiceSettings {
 
   // Voice tab visuals
   voiceBackdropLabels: VoiceBackdropLabels;
+  voiceBackdropSpeed: VoiceBackdropSpeed;
+  voiceBackdropColor: VoiceBackdropColorMode;
 
   // Advanced
   autoPlayTTS: boolean;
@@ -101,6 +107,8 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   wakeWordChime: true,
 
   voiceBackdropLabels: "titles",
+  voiceBackdropSpeed: "normal",
+  voiceBackdropColor: "status",
 
   autoPlayTTS: false,
   ttsQuality: "high",
@@ -137,6 +145,8 @@ interface VoiceSettingsStore extends VoiceSettings {
 
   setWakeWord: (patch: Partial<Pick<VoiceSettings, WakeWordSettingKey>>) => void;
   setVoiceBackdropLabels: (labels: VoiceBackdropLabels) => void;
+  setVoiceBackdropSpeed: (speed: VoiceBackdropSpeed) => void;
+  setVoiceBackdropColor: (color: VoiceBackdropColorMode) => void;
 
   setAutoPlayTTS: (autoPlay: boolean) => void;
   setTTSQuality: (quality: "low" | "high") => void;
@@ -181,6 +191,8 @@ export const useVoiceSettings = create<VoiceSettingsStore>()(
       }),
 
       setVoiceBackdropLabels: (labels) => set({ voiceBackdropLabels: labels }),
+      setVoiceBackdropSpeed: (speed) => set({ voiceBackdropSpeed: speed }),
+      setVoiceBackdropColor: (color) => set({ voiceBackdropColor: color }),
 
       setAutoPlayTTS: (autoPlay) => set({ autoPlayTTS: autoPlay }),
       setTTSQuality: (quality) => set({ ttsQuality: quality }),

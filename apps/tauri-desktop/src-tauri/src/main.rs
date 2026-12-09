@@ -94,6 +94,7 @@ fn main() {
             desktop::desktop_info,
             desktop::desktop_set_preferences,
             desktop::desktop_open_folder,
+            desktop::desktop_open_url,
             updater::check_update,
             updater::install_update,
         ])

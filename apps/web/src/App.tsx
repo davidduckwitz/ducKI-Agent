@@ -1,4 +1,4 @@
-import { getApiBaseUrl } from "./lib/backendUrl";
+import { getApiBaseUrl, routerBasename } from "./lib/backendUrl";
 import { useVoiceSettings } from "./hooks/useVoiceSettings";
 import { Suspense, lazy, useEffect, type ReactNode } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
@@ -225,13 +225,13 @@ function AppContent() {
   );
 }
 
-// Honour Vite's base (e.g. "/web/") so routing works under a sub-path deploy.
-// React Router wants a basename without a trailing slash; "/" means root.
-const routerBasename = import.meta.env.BASE_URL.replace(/\/$/, "") || "/";
+// Honour a proxy prefix (HA Ingress) or Vite's base (e.g. "/web/") so routing works under a
+// sub-path deploy. React Router wants a basename without a trailing slash; "/" means root.
+const basename = routerBasename(import.meta.env.BASE_URL);
 
 export default function App() {
   return (
-    <BrowserRouter basename={routerBasename}>
+    <BrowserRouter basename={basename}>
       <AppContent />
     </BrowserRouter>
   );

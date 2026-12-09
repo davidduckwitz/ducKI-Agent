@@ -7,7 +7,12 @@ import { autoStartChatterbox, chatterboxStatus, controlChatterbox, localChatterb
 const database = (values: Record<string, string> = {}) => ({
   getSetting: async (key: string) => values[key],
 }) as DatabaseService;
-vi.mock("node:child_process", () => ({ spawn: vi.fn(), execFileSync: vi.fn() }));
+vi.mock("node:child_process", () => ({ spawn: vi.fn(), execFileSync: vi.fn(), spawnSync: vi.fn() }));
+// Environment probe (python -c ...): complete CUDA install unless a test overrides it.
+const COMPLETE = ["MISSING=", "TORCH=2.6.0+cu126"].join("\n");
+const probe = vi.hoisted(() => ({ output: "" }));
+probe.output = COMPLETE;
+vi.mock("./qwen-tts-runtime.js", () => ({ run: vi.fn(async () => ({ code: 0, output: probe.output })) }));
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Chatterbox lifecycle", () => {
@@ -45,6 +50,16 @@ describe("Chatterbox lifecycle", () => {
     await vi.waitFor(() => expect(finish).toBeDefined());
     finish(new Response("Model busy", { status: 409 }));
     await expect(task).rejects.toThrow("Model busy");
+  });
+  it("refuses to start without torch and offers the setup instead", async () => {
+    probe.output = ["MISSING=torch,torchaudio,chatterbox", "TORCH="].join("\n");
+    try {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("connection refused")));
+      // Bypass the 60s probe cache from earlier tests: start() always re-checks.
+      await expect(controlChatterbox(database(), "start")).rejects.toThrow("Umgebung einrichten");
+      expect(await chatterboxStatus(database())).toMatchObject({ envReady: false, missingPackages: ["torch", "torchaudio", "chatterbox"] });
+      expect(spawn).not.toHaveBeenCalled();
+    } finally { probe.output = COMPLETE; }
   });
   it("starts V3 and treats an intentional Windows process-tree stop as success", async () => {
     let running = false;

@@ -34,7 +34,8 @@ export function MobileTopBar({
   const startNewChat = () => {
     useAppStore.getState().clearChat();
     setConversationId(undefined);
-    navigate("/chat");
+    // In the voice workspace a new chat starts there too instead of dropping back to text chat.
+    navigate(location.pathname.startsWith("/audio") ? "/audio" : "/chat");
   };
 
   return (
