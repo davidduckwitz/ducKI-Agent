@@ -1,5 +1,5 @@
 /**
- * Optional external components (ffmpeg, ffprobe, yt-dlp) that the agent uses but that are NOT
+ * Optional external components (ffmpeg, ffprobe, yt-dlp, agent-desktop) that the agent uses but that are NOT
  * required to ship inside the installer. Every component is located through ONE resolution chain:
  *
  *   1. explicit path   (Settings `COMPONENT_PATH_<ID>` or env `<ID>_PATH`)
@@ -36,10 +36,12 @@ import {
   type PackStatus,
 } from "./module-packs.js";
 
-export type ComponentId = "ffmpeg" | "ffprobe" | "yt-dlp";
+export type ComponentId = "ffmpeg" | "ffprobe" | "yt-dlp" | "agent-desktop";
 /** Binary components plus the npm-module and asset packs from module-packs.ts. */
 export type AnyComponentId = ComponentId | ModulePackId | AssetPackId;
 export type ComponentSource = "setting" | "pack" | "bundled" | "system" | "missing";
+
+type BinaryGroup = "ffmpeg" | "yt-dlp" | "agent-desktop";
 
 interface ComponentDef {
   id: ComponentId;
@@ -48,7 +50,7 @@ interface ComponentDef {
   /** Executable base name without extension. */
   exe: string;
   /** Pack that provides this component; components of one group install together. */
-  group: "ffmpeg" | "yt-dlp";
+  group: BinaryGroup;
   /** Rough download size shown in the UI. */
   approxSizeMb: number;
 }
@@ -77,6 +79,14 @@ const DEFS: Record<ComponentId, ComponentDef> = {
     exe: "yt-dlp",
     group: "yt-dlp",
     approxSizeMb: 18,
+  },
+  "agent-desktop": {
+    id: "agent-desktop",
+    label: "agent-desktop",
+    description: "Desktop-Steuerung über Bedienungshilfen (Element-IDs statt Pixel, ohne Maus) für die Bildschirmfreigabe.",
+    exe: "agent-desktop",
+    group: "agent-desktop",
+    approxSizeMb: 12,
   },
 };
 
@@ -195,10 +205,14 @@ export interface ComponentStatus {
 }
 
 function probeVersion(path: string, id: ComponentId): Promise<string | undefined> {
-  const args = id === "yt-dlp" ? ["--version"] : ["-version"];
+  const args = id === "yt-dlp" ? ["--version"] : id === "agent-desktop" ? ["version"] : ["-version"];
   return new Promise((resolve) => {
     execFile(path, args, { timeout: 8000, windowsHide: true }, (error, stdout) => {
       if (error) return resolve(undefined);
+      if (id === "agent-desktop") {
+        try { return resolve(String((JSON.parse(String(stdout)) as { data?: { version?: string } }).data?.version ?? "ok")); }
+        catch { return resolve(undefined); }
+      }
       const first = String(stdout).split(/\r?\n/)[0]?.trim() ?? "";
       resolve(first.replace(/^(ffmpeg|ffprobe) version\s+/i, "").split(" ")[0] || first || "ok");
     });
@@ -278,9 +292,15 @@ const installErrors = new Map<string, string>();
 
 interface PackSource {
   url: string;
-  /** Fetches the expected SHA-256 (hex) for the download. */
-  expectedSha256: () => Promise<string>;
+  algorithm: "sha256" | "sha512";
+  /** Fetches (or returns the pinned) expected digest (hex) for the download. */
+  expectedDigest: () => Promise<string>;
 }
+
+/** agent-desktop is pinned: its JSON output format is what screen_share parses. The digest is the
+ *  npm registry's integrity value for exactly this tarball. */
+const AGENT_DESKTOP_VERSION = "1.4.0";
+const AGENT_DESKTOP_INTEGRITY = "sha512-Etg1Djy8Ii+oSebkFtuGPi4IQpgpuI/KJYffl/un4pMJVo79NqEZ+wIzYudQGHyzUjLfzkSUbl/LSnbQpmYKlg==";
 
 async function fetchText(url: string): Promise<string> {
   const res = await fetch(url, { redirect: "follow" });
@@ -288,11 +308,12 @@ async function fetchText(url: string): Promise<string> {
   return res.text();
 }
 
-const SOURCES: Record<"ffmpeg" | "yt-dlp", PackSource> = {
+const SOURCES: Record<BinaryGroup, PackSource> = {
   // gyan.dev publishes the SHA-256 of each build next to the archive.
   ffmpeg: {
     url: "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-    expectedSha256: async () => {
+    algorithm: "sha256",
+    expectedDigest: async () => {
       const text = await fetchText("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256");
       const m = text.match(/[a-f0-9]{64}/i);
       if (!m) throw new Error("Prüfsumme für ffmpeg konnte nicht gelesen werden");
@@ -301,13 +322,19 @@ const SOURCES: Record<"ffmpeg" | "yt-dlp", PackSource> = {
   },
   "yt-dlp": {
     url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-    expectedSha256: async () => {
+    algorithm: "sha256",
+    expectedDigest: async () => {
       const text = await fetchText("https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS");
       const line = text.split(/\r?\n/).find((l) => /\s\*?yt-dlp\.exe\s*$/.test(l));
       const m = line?.match(/^([a-f0-9]{64})/i);
       if (!m) throw new Error("Prüfsumme für yt-dlp konnte nicht gelesen werden");
       return m[1]!.toLowerCase();
     },
+  },
+  "agent-desktop": {
+    url: `https://registry.npmjs.org/agent-desktop/-/agent-desktop-${AGENT_DESKTOP_VERSION}.tgz`,
+    algorithm: "sha512",
+    expectedDigest: async () => Buffer.from(AGENT_DESKTOP_INTEGRITY.slice("sha512-".length), "base64").toString("hex"),
   },
 };
 
@@ -324,9 +351,9 @@ async function download(url: string, dest: string, onProgress?: (p: InstallProgr
   await pipeline(source, createWriteStream(dest));
 }
 
-function sha256Of(file: string): Promise<string> {
+function digestOf(file: string, algorithm: "sha256" | "sha512"): Promise<string> {
   return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
+    const hash = createHash(algorithm);
     const stream = createReadStream(file);
     stream.on("data", (d) => hash.update(d));
     stream.on("error", reject);
@@ -400,12 +427,12 @@ export async function installComponent(id: AnyComponentId, onProgress?: (p: Inst
   try {
     mkdirSync(workDir, { recursive: true });
     const source = SOURCES[group];
-    const expected = await source.expectedSha256();
-    const archive = join(workDir, group === "ffmpeg" ? "pack.zip" : "yt-dlp.exe");
+    const expected = await source.expectedDigest();
+    const archive = join(workDir, group === "ffmpeg" ? "pack.zip" : group === "agent-desktop" ? "pack.tgz" : "yt-dlp.exe");
     await download(source.url, archive, report);
 
     report({ phase: "verify", received: 0, total: 0 });
-    const actual = await sha256Of(archive);
+    const actual = await digestOf(archive, source.algorithm);
     if (actual !== expected) throw new Error("Prüfsumme stimmt nicht überein - Download wurde verworfen.");
 
     mkdirSync(groupDir, { recursive: true });
@@ -419,6 +446,14 @@ export async function installComponent(id: AnyComponentId, onProgress?: (p: Inst
         if (!found) throw new Error(`${name} nicht im Archiv gefunden`);
         copyFileSync(found, join(groupDir, name));
       }
+    } else if (group === "agent-desktop") {
+      report({ phase: "extract", received: 0, total: 0 });
+      const extracted = join(workDir, "x");
+      mkdirSync(extracted);
+      await extractZip(archive, extracted); // bsdtar reads .tgz as well
+      const found = findFile(extracted, "agent-desktop-win32-x64.exe");
+      if (!found) throw new Error("agent-desktop-win32-x64.exe nicht im Paket gefunden");
+      copyFileSync(found, join(groupDir, "agent-desktop.exe"));
     } else {
       copyFileSync(archive, join(groupDir, "yt-dlp.exe"));
     }
