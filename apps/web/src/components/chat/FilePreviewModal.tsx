@@ -115,8 +115,8 @@ export function FilePreviewModal() {
         <div className="flex flex-wrap gap-2">
           {file?.content !== undefined && <CopyButton text={file.content} label="Inhalt kopieren" className="border border-border px-2 py-1 text-xs" />}
           <CopyButton text={path} label="Pfad kopieren" className="border border-border px-2 py-1 text-xs" />
-          <button type="button" onClick={() => { openBrowserUrl(api.shared.viewUrl(path)); close(); }} className="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"><Globe2 className="h-3 w-3" />Im Browser</button>
-          <a href={api.shared.viewUrl(path)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"><ExternalLink className="h-3 w-3" />Öffnen</a>
+          <button type="button" onClick={() => { openBrowserUrl(api.shared.pageUrl(path)); close(); }} className="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"><Globe2 className="h-3 w-3" />Im Browser</button>
+          <a href={api.shared.pageUrl(path)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"><ExternalLink className="h-3 w-3" />Öffnen</a>
           <a href={api.shared.downloadUrl(path)} className="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"><Download className="h-3 w-3" />Herunterladen</a>
         </div>
         <div className="min-h-0 flex-1 overflow-auto">

@@ -827,6 +827,15 @@ export const api = {
       request<{ path: string; size: number; isText: boolean; content?: string; contentBase64?: string }>(`/shared/read?path=${encodeURIComponent(path)}`),
     downloadUrl: (path: string) => `${getBaseUrl()}/shared/download?path=${encodeURIComponent(path)}`,
     viewUrl: (path: string) => `${getBaseUrl()}/shared/view?path=${encodeURIComponent(path)}`,
+    /** Path-based page URL for opening a file in a tab: CDN/inline scripts run and relative
+     *  assets (style.css next to index.html) resolve - see /shared/serve/* on the server. */
+    pageUrl: (path: string) =>
+      `${getAbsoluteApiBaseUrl()}/shared/serve/${path
+        .replaceAll("\\", "/")
+        .replace(/^\/+/, "")
+        .split("/")
+        .map((segment) => encodeURIComponent(segment))
+        .join("/")}`,
     writeFile: (path: string, content: string) =>
       request<{ written: boolean; path: string }>("/shared/write", {
         method: "POST",

@@ -69,7 +69,7 @@ export function FileLinkChip({ rawText, relPath }: { rawText: string; relPath: s
 
   const handleOpenInternalBrowser = () => {
     setOpen(false);
-    openBrowserUrl(api.shared.viewUrl(relPath));
+    openBrowserUrl(api.shared.pageUrl(relPath));
   };
 
   const handleShowFile = () => {
@@ -79,7 +79,7 @@ export function FileLinkChip({ rawText, relPath }: { rawText: string; relPath: s
 
   const handleOpen = () => {
     setOpen(false);
-    window.open(api.shared.viewUrl(relPath), "_blank", "noopener,noreferrer");
+    window.open(api.shared.pageUrl(relPath), "_blank", "noopener,noreferrer");
   };
 
   const handleDelete = () => {

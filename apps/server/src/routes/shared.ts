@@ -165,6 +165,42 @@ sharedRouter.get("/view", (req, res) => {
   }
 });
 
+/**
+ * Opens a shared file as a page in its own tab: `/api/shared/serve/<folder>/<file>`.
+ *
+ * `/view?path=` is fine for an <img src>, but a generated HTML page broke there twice: helmet's
+ * default CSP (script-src 'self') blocked CDN scripts such as Tailwind and every inline script,
+ * and relative references (style.css, img/x.png) resolved against /api/shared/ instead of the
+ * page's folder. Path-based like the coding preview's /serve/*, with the same CSP that only
+ * restricts framing, so the page loads what it would load opened from disk.
+ */
+sharedRouter.get("/serve/*", (req, res) => {
+  try {
+    ensureSharedRoot();
+    const rel = String((req.params as Record<string, string>)["0"] ?? "");
+    let absolutePath = absoluteFromRelative(rel);
+    if (existsSync(absolutePath) && statSync(absolutePath).isDirectory()) {
+      absolutePath = join(absolutePath, "index.html");
+    }
+    if (!existsSync(absolutePath)) {
+      res.status(404).json(createApiError("File not found"));
+      return;
+    }
+
+    const trustedOrigins = "tauri://localhost https://tauri.localhost http://tauri.localhost https://ducki.cloud";
+    const selfHost = String(req.headers["host"] ?? "").trim();
+    const hostOrigins = /^[a-z0-9.-]+(:\d+)?$/i.test(selfHost) ? ` https://${selfHost} http://${selfHost}` : "";
+    const extra = process.env["DUCKI_FRAME_ANCESTORS"] ? ` ${process.env["DUCKI_FRAME_ANCESTORS"]}` : "";
+    res.setHeader("Content-Security-Policy", `frame-ancestors 'self' http://localhost:* http://127.0.0.1:* ${trustedOrigins}${hostOrigins}${extra}`);
+    res.removeHeader("X-Frame-Options");
+    res.removeHeader("Cross-Origin-Embedder-Policy");
+    res.setHeader("Cache-Control", "no-store, must-revalidate");
+    res.sendFile(absolutePath);
+  } catch (error) {
+    res.status(400).json(createApiError(error instanceof Error ? error.message : String(error)));
+  }
+});
+
 sharedRouter.post("/write", (req, res) => {
   try {
     ensureSharedRoot();
