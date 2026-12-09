@@ -215,7 +215,10 @@ export function SkillManager() {
 
   const alwaysLoadedSkills = useMemo(() => {
     const setting = settings.find((item) => item.key === "ALWAYS_LOAD_SKILLS");
-    return parseEnabledSkills(setting?.value);
+    // Unset means the server's built-in default (DEFAULT_ALWAYS_LOAD_SKILLS in the agent):
+    // show it, so switching it off writes an explicit list the server then respects.
+    if (!setting?.value?.trim()) return ["ducki-basics"];
+    return parseEnabledSkills(setting.value);
   }, [settings]);
 
   const enabledSet = useMemo(() => new Set(enabledSkills), [enabledSkills]);

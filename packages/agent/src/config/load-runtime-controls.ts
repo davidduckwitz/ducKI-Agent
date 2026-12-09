@@ -1,6 +1,13 @@
 import type { AgentRuntimeControls } from "./interfaces_types.js";
 import { createProviderSettings, type ProviderSettings } from "./provider-settings.js";
 
+/**
+ * Skills loaded into every run unless the user configured ALWAYS_LOAD_SKILLS themselves.
+ * `ducki-basics` is the compact core rulebook (apps/server/skills/ducki-basics) that keeps the
+ * agent usable when every other skill is disabled. A missing skill is simply skipped.
+ */
+export const DEFAULT_ALWAYS_LOAD_SKILLS: readonly string[] = ["ducki-basics"];
+
 export type AgentModelProfile = "legacy" | "small" | "balanced" | "large";
 
 type ProfileDefaults = {
@@ -241,7 +248,9 @@ export function loadAgentRuntimeControls(): AgentRuntimeControls {
     autoSkillFallbackNone: (process.env["AGENT_AUTO_SKILL_FALLBACK_NONE"] ?? "false").toLowerCase() !== "false",
     enabledSkillAllowlist: (process.env["AGENT_ENABLED_SKILL_ALLOWLIST"] ?? "").split(",").filter(Boolean),
     enabledOptionalTools: (process.env["AGENT_ENABLED_OPTIONAL_TOOLS"] ?? "").split(",").filter(Boolean),
-    alwaysLoadSkills: (process.env["AGENT_ALWAYS_LOAD_SKILLS"] ?? "").split(",").filter(Boolean),
+    alwaysLoadSkills: process.env["AGENT_ALWAYS_LOAD_SKILLS"] === undefined
+      ? [...DEFAULT_ALWAYS_LOAD_SKILLS]
+      : process.env["AGENT_ALWAYS_LOAD_SKILLS"].split(",").filter(Boolean),
 
     providerErrorRetryPolicy: (process.env["AGENT_PROVIDER_ERROR_RETRY_POLICY"] ?? "auto") as "auto" | "manual",
     providerErrorMaxRetries: providerSettings.errorClassifier?.maxRetryAttempts ?? 3,

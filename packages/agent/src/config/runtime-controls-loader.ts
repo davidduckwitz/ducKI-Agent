@@ -1,4 +1,5 @@
 import type { DatabaseService } from "@ducki/database";
+import { DEFAULT_ALWAYS_LOAD_SKILLS } from "./load-runtime-controls.js";
 import type { LLMProvider } from "@ducki/providers";
 import type { AgentRuntimeControls } from "./interfaces_types.js";
 
@@ -285,7 +286,10 @@ export class RuntimeControlsLoader {
         autoSkillFallbackNone: this.parseBooleanSetting(get("AGENT_AUTO_SKILL_FALLBACK_NONE"), defaults.autoSkillFallbackNone),
         enabledSkillAllowlist: this.parseSlugListSetting(get("ENABLED_SKILLS")),
         enabledOptionalTools: this.parseSlugListSetting(get("ENABLED_OPTIONAL_TOOLS")),
-        alwaysLoadSkills: this.parseSlugListSetting(get("ALWAYS_LOAD_SKILLS")),
+        // Unset -> the built-in core rulebook. An explicit list (even "[]") is the user's choice.
+        alwaysLoadSkills: get("ALWAYS_LOAD_SKILLS") === undefined
+          ? [...DEFAULT_ALWAYS_LOAD_SKILLS]
+          : this.parseSlugListSetting(get("ALWAYS_LOAD_SKILLS")),
         // Provider Settings (NEW)
         providerErrorRetryPolicy: (get("AGENT_PROVIDER_ERROR_RETRY_POLICY") ?? defaults.providerErrorRetryPolicy) as any,
         providerErrorMaxRetries: this.parseNumberSetting(get("AGENT_PROVIDER_ERROR_MAX_RETRIES"), defaults.providerErrorMaxRetries, 1, 10),
