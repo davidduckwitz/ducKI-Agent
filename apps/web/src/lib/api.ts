@@ -46,6 +46,23 @@ export interface SessionChecklistItem {
   updatedAt: string;
 }
 
+/** File -> raw base64 (without the data: prefix), for the legacy JSON upload fallback. An empty
+ *  result means the browser could not encode it (very large files) - fail loudly instead of
+ *  uploading nothing. */
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const value = String(reader.result ?? "");
+      const base64 = value.includes(",") ? (value.split(",")[1] ?? "") : value;
+      if (!base64 && file.size > 0) reject(new Error(`${file.name}: Datei zu groß für diesen Server`));
+      else resolve(base64);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error(`${file.name}: konnte nicht gelesen werden`));
+    reader.readAsDataURL(file);
+  });
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   // No localhost fallback: it used to retry every failed request against
   // http://localhost:3001, which silently queried the wrong machine in remote mode and
@@ -867,6 +884,30 @@ export const api = {
         method: "POST",
         body: JSON.stringify(data),
       }),
+    /**
+     * Uploads a File as a raw streamed body (POST /shared/upload-stream) - no base64, no 50 MB
+     * JSON limit, so large videos work. A backend that predates that route (the web UI on the
+     * landing can talk to an older agent) answers 404; then this falls back to the base64
+     * /shared/upload, which still works for files up to ~37 MB.
+     */
+    uploadBlob: async (file: File, folder?: string): Promise<{ uploaded: boolean; path: string; size: number }> => {
+      const params = new URLSearchParams({ fileName: file.name });
+      if (folder) params.set("folder", folder);
+      const res = await fetch(`${getApiBaseUrl()}/shared/upload-stream?${params.toString()}`, {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      if (res.status === 404) {
+        const contentBase64 = await readFileAsBase64(file);
+        return api.shared.uploadFile({ fileName: file.name, contentBase64, folder });
+      }
+      if (!res.ok) {
+        const error = (await res.json().catch(() => ({ error: res.statusText }))) as { error?: string };
+        throw new Error(error.error ?? `HTTP ${res.status}`);
+      }
+      return ((await res.json()) as { data: { uploaded: boolean; path: string; size: number } }).data;
+    },
     moveFile: (fromPath: string, toPath: string) =>
       request<{ moved: boolean; fromPath: string; toPath: string }>("/shared/move", {
         method: "POST",

@@ -724,18 +724,6 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
     void conversationsQuery.fetchNextPage();
   };
 
-  const toBase64 = (file: File): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const value = String(reader.result ?? "");
-        const base64 = value.includes(",") ? (value.split(",")[1] ?? "") : value;
-        resolve(base64);
-      };
-      reader.onerror = () => reject(new Error(t("chat.attachFile")));
-      reader.readAsDataURL(file);
-    });
-
   // Other surfaces (e.g. the voice backdrop's "Agent fragen") hand a prompt to the chat via
   // a window event: `send: true` sends it right away, otherwise it only fills the composer.
   const handleSendRef = useRef<(input: string) => Promise<boolean>>(async () => false);
@@ -761,12 +749,7 @@ export function ChatContainer({ hideTranscript = false }: { hideTranscript?: boo
       setUploading(true);
       try {
         for (const file of attachedFiles) {
-          const contentBase64 = await toBase64(file);
-          const uploaded = await api.shared.uploadFile({
-            fileName: file.name,
-            contentBase64,
-            folder: "chat-uploads",
-          });
+          const uploaded = await api.shared.uploadBlob(file, "chat-uploads");
           attachments.push({ name: file.name, path: uploaded.path, mimeType: file.type || undefined });
         }
 

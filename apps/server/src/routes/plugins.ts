@@ -1,5 +1,6 @@
 import { Router, type IRouter } from "express";
-import { readFileSync, existsSync, mkdirSync, writeFileSync, renameSync, rmSync, readdirSync, statSync, createReadStream } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, writeFileSync, renameSync, rmSync, readdirSync, statSync, createReadStream, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { join, dirname, resolve, relative, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -8,6 +9,7 @@ import type { ToolExecutor } from "@ducki/shared";
 import { loadPlugins, setPluginEnabled, pluginsRoot, parsePluginManifest, validatePluginDir, type LoadedPluginInfo } from "@ducki/agent";
 import type { CodingAgent, AgentEventEmitter } from "@ducki/agent";
 import { isAbortError } from "@ducki/providers";
+import { SHARED_WORKSPACE_ROOT } from "@ducki/tools";
 import type { DatabaseService } from "@ducki/database";
 import { getPluginSettings, setPluginSetting } from "@ducki/database";
 import { agentRegistry } from "../lib/agent-registry.js";
@@ -361,6 +363,69 @@ pluginsRouter.post("/:name/invoke", async (req, res, next) => {
     if (!exec.success) { res.status(400).json(createApiError(exec.error ?? "Tool execution failed")); return; }
     res.json(createApiResponse(exec.data));
   } catch (error) {
+    next(error);
+  }
+});
+
+/** Ceiling for one streamed plugin upload (videos). Big enough for long phone recordings,
+ *  bounded so a runaway client can't fill the disk unnoticed. */
+const PLUGIN_UPLOAD_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+
+/**
+ * POST /api/plugins/:name/upload?filename=<name> - raw binary body (NOT JSON/base64), streamed
+ * straight to disk under shared-workspace/plugin-uploads/<plugin>/. Returns the
+ * shared-workspace-relative `path`, which the page then hands to its own tool (e.g. the
+ * video-editor's add_clip `video_path`). Exists because a plugin page reading a large video via
+ * FileReader.readAsDataURL either exceeds the 50 MB JSON body limit or gets an EMPTY data URL
+ * from the browser - the tool then saw no video at all ("video_base64 ist erforderlich").
+ * express.json() only parses application/json, so this body arrives unconsumed.
+ */
+pluginsRouter.post("/:name/upload", async (req, res, next) => {
+  try {
+    const name = String(req.params.name ?? "");
+    if (!SAFE_NAME.test(name)) { res.status(400).json(createApiError("Invalid plugin name")); return; }
+    const info = (await currentPlugins(req)).find((p) => p.name === name);
+    if (!info) { res.status(404).json(createApiError("Plugin not found")); return; }
+    if (!info.enabled) { res.status(409).json(createApiError("Plugin is disabled")); return; }
+    if ((req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+      res.status(415).json(createApiError("Send the file as a raw binary body, not JSON"));
+      return;
+    }
+    const declared = Number(req.headers["content-length"] ?? NaN);
+    if (Number.isFinite(declared) && declared > PLUGIN_UPLOAD_MAX_BYTES) {
+      res.status(413).json(createApiError("File too large"));
+      return;
+    }
+
+    const rawName = String(req.query["filename"] ?? "upload.bin");
+    const baseName = rawName.split(/[\\/]/).pop() ?? "upload.bin";
+    const safeName = baseName.replace(/[^\w.\- ]+/g, "_").replace(/^\.+/, "").slice(-120) || "upload.bin";
+    const relDir = `plugin-uploads/${name}`;
+    const relPath = `${relDir}/${Date.now()}-${randomUUID().slice(0, 8)}-${safeName}`;
+    const absDir = resolve(SHARED_WORKSPACE_ROOT, relDir);
+    const absPath = resolve(SHARED_WORKSPACE_ROOT, relPath);
+    mkdirSync(absDir, { recursive: true });
+
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > PLUGIN_UPLOAD_MAX_BYTES) req.destroy(new Error("File too large"));
+    });
+    try {
+      await pipeline(req, createWriteStream(absPath));
+    } catch (error) {
+      rmSync(absPath, { force: true });
+      throw error;
+    }
+    if (size === 0) {
+      rmSync(absPath, { force: true });
+      res.status(400).json(createApiError("Empty upload"));
+      return;
+    }
+    res.json(createApiResponse({ uploaded: true, path: relPath, size }));
+  } catch (error) {
+    if (res.headersSent) return;
+    if (error instanceof Error && /too large/i.test(error.message)) { res.status(413).json(createApiError("File too large")); return; }
     next(error);
   }
 });

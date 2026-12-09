@@ -7,6 +7,12 @@ import { analyzeVideo } from "./video-processing.js";
 import type { DatabaseService } from "@ducki/database";
 import type { Logger } from "@ducki/logger";
 
+/** How an attachment's location is shown to the model: the same "shared-workspace/<rel>" form
+ *  the text/PDF blocks use, which file tools and plugin *_path inputs both accept. */
+function sharedWorkspaceLabel(relativePath: string): string {
+  return `shared-workspace/${relativePath.replace(/\\/g, "/").replace(/^\/+/, "")}`;
+}
+
 /**
  * Turns a user turn's attachments into LLM content: images (compressed to a size the
  * providers accept), video (keyframes + transcript via media/video-processing), PDFs and text
@@ -147,6 +153,9 @@ export class AttachmentContentBuilder {
     for (const attachment of videoAttachments) {
       try {
         let buffer: Buffer | undefined;
+        // Where the ORIGINAL file lives, so tools (e.g. the video-editor plugin's add_clip
+        // video_path) can work on it - the transcript + frames below are only a preview.
+        const fileLabel = attachment.path ? `, Datei: ${sharedWorkspaceLabel(attachment.path)}` : "";
         if (attachment.path) {
           const absolutePath = resolve(workspaceRoot, attachment.path);
           if (absolutePath !== workspaceRoot && !absolutePath.startsWith(workspaceRoot + sep)) {
@@ -166,12 +175,12 @@ export class AttachmentContentBuilder {
 
         const analysis = await analyzeVideo(this.db, this.logger, buffer);
         if (!analysis) {
-          text += `\n\n[Video "${attachment.name}" konnte nicht analysiert werden (ffmpeg nicht verfuegbar oder Datei zu gross).]`;
+          text += `\n\n[Video "${attachment.name}"${fileLabel} - konnte nicht analysiert werden (ffmpeg nicht verfuegbar oder Datei zu gross).]`;
           continue;
         }
 
         const durationLabel = `${Math.round(analysis.durationSec)}s${analysis.truncated ? ", nur die ersten 180s ausgewertet" : ""}`;
-        text += `\n\n[Video "${attachment.name}", ${durationLabel}]`;
+        text += `\n\n[Video "${attachment.name}", ${durationLabel}${fileLabel}]`;
         text += analysis.transcript
           ? `\nTranskript: ${analysis.transcript}`
           : `\nTranskript: (keine Sprache erkannt)`;
@@ -263,10 +272,23 @@ export class AttachmentContentBuilder {
       this.buildAttachmentVideoContent(attachments),
       this.buildAttachmentTextContent(attachments),
     ]);
-    const combinedText = `${text}${attachmentText}${videoResult.text}`;
+    const combinedText = `${text}${attachmentText}${videoResult.text}${this.buildAttachmentLocationNote(attachments)}`;
     const allImageBlocks = [...imageBlocks, ...videoResult.frameBlocks];
     if (allImageBlocks.length === 0) return combinedText;
     return [{ type: "text", text: combinedText }, ...allImageBlocks];
+  }
+
+  /**
+   * Lists where binary attachments (images, audio, other files - not video/text/PDF, whose
+   * blocks already name their path) are stored. Images otherwise reach the model only as
+   * pixels, so a tool that needs the actual file (e.g. a plugin's image_path/audio_path input)
+   * would have nothing to pass.
+   */
+  buildAttachmentLocationNote(attachments: AgentRunAttachment[]): string {
+    const lines = attachments
+      .filter((att) => att.path && !this.isVideoAttachment(att) && !this.isTextAttachment(att) && !this.isPdfAttachment(att))
+      .map((att) => `- ${att.name || att.path}: ${sharedWorkspaceLabel(att.path as string)}`);
+    return lines.length > 0 ? `\n\n[Angehaengte Dateien:\n${lines.join("\n")}]` : "";
   }
 
   isPdfAttachment(attachment: AgentRunAttachment): boolean {
