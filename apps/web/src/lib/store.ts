@@ -816,9 +816,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...(activity.url ? { url: activity.url } : {}),
             ...(activity.title ? { title: activity.title } : {}),
             lastUsed: activity.timestamp,
-            isActive: activity.action !== "close" || !activity.success,
+            isActive: activity.action !== "close" || !activity.success || activity.keptOpen === true,
           });
-          if (activity.action === "close" && activity.success) get().removeBrowserSession(sessionId);
+          if (activity.action === "close" && activity.success && !activity.keptOpen) get().removeBrowserSession(sessionId);
         } else if (activity.success) {
           void get().refreshBrowserSessions();
         }

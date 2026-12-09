@@ -11,6 +11,8 @@ export interface BrowserActivity {
   error?: string;
   url?: string;
   title?: string;
+  /** An agent close that was skipped because the session is being watched live. */
+  keptOpen?: boolean;
   timestamp: string;
 }
 

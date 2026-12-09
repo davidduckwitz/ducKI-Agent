@@ -272,3 +272,55 @@ describe.skipIf(!browserAvailable)("browser tool - snapshot / text-based targeti
     expect((r.data as { dirty: boolean }).dirty).toBe(false);
   }, 10000);
 });
+
+describe.skipIf(!browserAvailable)("browser tool - agent close while the user watches", () => {
+  it("keeps a live-watched session open on an agent close, but closes it for the user", async () => {
+    const shot = await executeInWorker({
+      action: "screenshot_url",
+      sessionId: "watched-close-test",
+      newSession: true,
+      headless: true,
+      url: PAGE_URL,
+      timeoutMs: 20000,
+    });
+    expect(shot.success).toBe(true);
+    const sessionId = (shot.data as { sessionId: string }).sessionId;
+
+    // The worker forwards screencast frames over process.send; inside a vitest fork that is the
+    // test runner's own IPC channel, which rejects them. The stream itself is all this needs.
+    const originalSend = process.send;
+    (process as { send?: unknown }).send = undefined;
+    try {
+    await executeInWorker({ action: "stream_start", sessionId, viewerId: "ui-viewer" });
+
+    // The agent verifies the page and asks to close: the preview the user watches must stay.
+    const agentShot = await executeInWorker({ action: "screenshot_url", sessionId, url: PAGE_URL, close: true, timeoutMs: 20000 });
+    expect(agentShot.success).toBe(true);
+    expect((agentShot.data as { closed: boolean; sessionId: string | null }).closed).toBe(false);
+    expect((agentShot.data as { sessionId: string | null }).sessionId).toBe(sessionId);
+    const agentClose = await executeInWorker({ action: "close", sessionId });
+    expect((agentClose.data as { closed: boolean }).closed).toBe(false);
+
+    // The user closing it from the UI still closes it.
+    const userClose = await executeInWorker({ action: "close", sessionId, actor: "user" });
+    expect((userClose.data as { closed: boolean }).closed).toBe(true);
+    } finally {
+      (process as { send?: unknown }).send = originalSend;
+    }
+  }, 60000);
+
+  it("still closes an unwatched session on an agent close", async () => {
+    const shot = await executeInWorker({
+      action: "screenshot_url",
+      sessionId: "unwatched-close-test",
+      newSession: true,
+      headless: true,
+      url: PAGE_URL,
+      close: true,
+      timeoutMs: 20000,
+    });
+    expect(shot.success).toBe(true);
+    expect((shot.data as { closed: boolean; sessionId: string | null }).closed).toBe(true);
+    expect((shot.data as { sessionId: string | null }).sessionId).toBeNull();
+  }, 60000);
+});
