@@ -104,6 +104,15 @@ for (const dirName of ['prompts', 'skills']) {
 }
 log('✓ Core prompts and skills bundled for first-run seeding');
 
+// The same web UI, served by the agent itself for phones/browsers reaching it over Tailscale
+// (Settings -> Fernzugriff; apps/server/src/lib/web-ui.ts looks for server-dist/web). The window
+// keeps using the copy tauri embeds via frontendDist. Splash files are desktop-only.
+if (!copyRecursive(webDistSrc, path.join(serverDistDest, 'web'), (_p, name) => name.startsWith('desktop-splash'))) {
+  log('✗ Could not copy apps/web/dist into server-dist/web');
+  process.exit(1);
+}
+log('✓ Web UI copied for remote access (server-dist/web)');
+
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }

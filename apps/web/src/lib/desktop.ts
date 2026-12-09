@@ -60,6 +60,13 @@ export async function openDesktopFolder(kind: DesktopFolder): Promise<void> {
   if (invoke) await invoke("desktop_open_folder", { kind });
 }
 
+/** Opens a Tailscale link in the system browser (desktop allowlists the host), else a new tab. */
+export async function openExternalUrl(url: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (invoke) await invoke("desktop_open_url", { url });
+  else window.open(url, "_blank", "noopener,noreferrer");
+}
+
 export interface DesktopUpdateInfo {
   version: string;
   currentVersion: string;

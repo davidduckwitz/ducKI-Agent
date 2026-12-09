@@ -15,6 +15,20 @@ export type RefinedPlan = Plan;
 
 /** Mirrors packages/database/src/schema.ts's sessionChecklist table - one row per plan step
  *  per run, independent of the (paginated) chat message list. */
+/** Mirrors apps/server/src/lib/remote-access.ts RemoteAccessStatus. */
+export interface RemoteAccessStatus {
+  enabled: boolean;
+  httpsPort: number;
+  serverPort?: number;
+  webUi: boolean;
+  tailscale: { installed: boolean; running: boolean; backendState?: string; dnsName?: string; version?: string };
+  active: boolean;
+  conflict?: string;
+  url?: string;
+  enableUrl?: string;
+  error?: string;
+}
+
 export interface SessionChecklistItem {
   id: number;
   conversationId: number;
@@ -542,6 +556,13 @@ export const api = {
       totalTablesInDb?: number;
       tables?: { expected: number; present: string[]; missing: string[]; allPresent: boolean } | null;
     }>("/settings/database/test", { method: "POST", body: JSON.stringify(payload) }),
+  },
+
+  remoteAccess: {
+    status: () => request<RemoteAccessStatus>("/remote-access"),
+    enable: (options: { httpsPort?: number; replace?: boolean } = {}) =>
+      request<RemoteAccessStatus>("/remote-access/enable", { method: "POST", body: JSON.stringify(options) }),
+    disable: () => request<RemoteAccessStatus>("/remote-access/disable", { method: "POST" }),
   },
 
   components: {

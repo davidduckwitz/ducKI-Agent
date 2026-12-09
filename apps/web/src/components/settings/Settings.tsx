@@ -19,6 +19,7 @@ import { DatabaseSettings } from "./DatabaseSettings";
 import { AnimationSettings } from "./AnimationSettings";
 import { BackendSettings } from "./BackendSettings";
 import { ComponentsSettings } from "./ComponentsSettings";
+import { RemoteAccessSettings } from "./RemoteAccessSettings";
 import { CloudBackupSettings } from "./CloudBackupSettings";
 import { VoiceSettings } from "./VoiceSettings";
 import { CodingAgentSettings } from "./CodingAgentSettings";
@@ -2156,6 +2157,7 @@ export function Settings() {
             {[
               { label: "Aktiver Provider", value: settingsMap.get("DEFAULT_PROVIDER") ?? "Nicht eingerichtet", tab: "Provider" as SettingsTab },
               { label: "Backend", value: "Verbindung verwalten", tab: "Backend" as SettingsTab },
+              { label: "Unterwegs nutzen", value: "Sprachmodus vom Handy über Tailscale", tab: "Backend" as SettingsTab },
               { label: "Agent", value: "Verhalten und Limits", tab: "Agent" as SettingsTab },
               { label: "Sprache", value: "STT & TTS konfigurieren", tab: "Voice" as SettingsTab },
               { label: "Daten & Speicher", value: "Datenbank und Backups", tab: "Database" as SettingsTab },
@@ -2209,6 +2211,8 @@ export function Settings() {
           <BackendSettings />
         </div>
       )}
+
+      {activeTab === "Backend" && <RemoteAccessSettings />}
 
       {activeTab === "Backend" && <ComponentsSettings />}
 

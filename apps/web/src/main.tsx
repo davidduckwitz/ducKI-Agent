@@ -6,6 +6,7 @@ import { I18nProvider } from "./lib/i18n";
 import { ThemeProvider } from "./components/theme/ThemeProvider";
 import { Toaster } from "./components/ui/sonner";
 import { installApiFetchRewrite } from "./lib/apiFetchRewrite";
+import { isDesktopApp } from "./lib/backendUrl";
 import "./index.css";
 
 // Route every "/api/..." request through the configured backend base (local or
@@ -45,3 +46,12 @@ ReactDOM.createRoot(root).render(
 );
 
 window.requestAnimationFrame(hideInitialLoader);
+
+// Installable as a home-screen app when served by the agent itself (phone via Tailscale -
+// Settings -> Fernzugriff). Not in the desktop window, and not in dev (Vite serves no sw.js
+// caching semantics worth testing there).
+if (import.meta.env.PROD && "serviceWorker" in navigator && window.isSecureContext && !isDesktopApp()) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => { /* installability only - never fatal */ });
+  });
+}
