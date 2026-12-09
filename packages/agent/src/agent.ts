@@ -1951,6 +1951,25 @@ export class Agent {
         validCalls.push({ id: callId, toolName: call.toolName, input: preflight.input });
       }
 
+      // Calls rejected BEFORE execution (preflight, repeat guard, circuit breaker, hooks, ...)
+      // already had their tool_call event, but no tool_result ever followed - their UI chips
+      // spun forever. Close each of them with its rejection outcome.
+      const executedIds = new Set(validCalls.map((c) => c.id));
+      for (const call of batch) {
+        const callId = call.id ?? `${call.toolName}_${JSON.stringify(call.input)}`;
+        const rejected = resultMap.get(callId);
+        if (executedIds.has(callId) || !rejected) continue;
+        const summary = summarizeToolCall(call.toolName, call.input);
+        emit("tool_result", `${summary} — ${rejected.success ? "OK" : `Fehler: ${rejected.error ?? "unbekannt"}`}`, {
+          toolBatchId,
+          toolName: call.toolName,
+          summary,
+          callId,
+          success: rejected.success,
+          error: rejected.error,
+        });
+      }
+
       const validationTime = Date.now() - batchValidationStart;
       this.logger.info("[TOOL-CALLS] Validation complete", {
         validCalls: validCalls.length,

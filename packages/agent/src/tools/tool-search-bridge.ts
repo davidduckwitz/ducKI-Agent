@@ -12,7 +12,7 @@ import type { Logger } from "@ducki/logger";
  *  - `tool_describe`: get the full schema for a specific tool
  *  - `tool_call`: execute a tool by name with arguments
  *
- * Core tools (filesystem, shell, browser, memory, task, project, etc.) are
+ * Core tools (filesystem, shell, browser, memory, etc.) are
  * always visible. Non-core tools (script-backed, optional, dynamic) are
  * deferred behind the bridge when the budget is exceeded.
  *
@@ -27,8 +27,9 @@ const CORE_TOOL_NAMES = new Set([
   "browser",
   "screen_share",
   "memory",
-  "project",
-  "task",
+  // project/task are NOT core: always visible, models (esp. after a "pick one next step"
+  // nudge) reached for them as busywork before coding - creating a project and a task per
+  // milestone instead of writing a single file. They stay reachable through tool_search.
   "history",
   "git",
   "skill_manage",
