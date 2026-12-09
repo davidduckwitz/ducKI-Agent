@@ -3617,6 +3617,9 @@ ${options.turnInstructions.trim()}` : "");
      * verdict it produced was about the stop message rather than about any work.
      */
     let runAbortedEarly: string | undefined;
+    // Tool schemas offered on the latest main call; the iteration-limit wrap-up resends them so
+    // providers that reject tool_use history without tool definitions (Anthropic) accept it.
+    let lastExposedTools: ReturnType<Executor["getToolDefinitions"]> | undefined;
     const repeatedToolCalls = new Map<string, number>();
     const successfulMutationCalls = new Set<string>();
     let malformedToolCallAttempts = 0;
@@ -4080,6 +4083,7 @@ ${options.turnInstructions.trim()}` : "");
             mainGenOptions.tools = allToolDefs;
           }
         }
+        lastExposedTools = mainGenOptions.tools;
         // Reset per-turn so a native call from a previous iteration never re-executes.
         currentNativeToolCalls = undefined;
         currentThinkingBlocks = undefined;
@@ -5262,6 +5266,31 @@ ${options.turnInstructions.trim()}` : "");
         browserToolsCount,
         cleanedResponseLength: cleanedResponse.length,
       });
+
+      // Out of iterations right after a tool batch: the only text left is what the model wrote
+      // BEFORE those tools ran ("Ich korrigiere das noch..."), so the run ended on an
+      // announcement and the user never heard that the work was done. Give the model one
+      // tool-free turn to report the outcome instead. Not for CodingAgent runs
+      // (getCurrentStepId): their attempt loop continues or summarizes on its own.
+      if (iterations >= adjustedControls.maxIterations && !this.stopRequested && !options.getCurrentStepId) {
+        const wrapUp = await this.generateIterationLimitWrapUp(
+          buildMessages,
+          lastExposedTools,
+          adjustedControls.maxOutputTokens,
+          options.localMessageId,
+          emit
+        );
+        if (wrapUp) {
+          finalResponse = wrapUp;
+          toolsJustExecuted = false;
+          if (options.stream && options.onChunk) options.onChunk(wrapUp);
+          const displayId = emitDisplayText(wrapUp);
+          if (displayId) {
+            lastDisplayMessageId = displayId;
+            lastDisplayText = wrapUp;
+          }
+        }
+      }
       continue; // Go to next iteration with tool results in conversation
     }
 
@@ -5800,6 +5829,58 @@ ${options.turnInstructions.trim()}` : "");
       ...(runAbortedEarly ? { abortedReason: runAbortedEarly } : {}),
       ...(!runAbortedEarly && iterations >= adjustedControls.maxIterations ? { iterationLimitReached: true } : {}),
     };
+  }
+
+  /**
+   * One tool-free model turn after the iteration budget ran out mid-work, so the run ends with
+   * a report of what was done instead of the announcement written before the last tool batch.
+   * Returns undefined when the model produced no usable text; the caller then keeps its
+   * existing final text (and the blank-response fallback still applies).
+   */
+  private async generateIterationLimitWrapUp(
+    buildMessages: (mode: "full" | "compact" | "minimal") => LLMMessage[],
+    tools: ReturnType<Executor["getToolDefinitions"]> | undefined,
+    maxOutputTokens: number,
+    localMessageId: string | undefined,
+    emit: (type: AgentRunEventType, message: string, data?: Record<string, unknown>) => void
+  ): Promise<string | undefined> {
+    const prompt: LLMMessage = {
+      role: "user",
+      content:
+        "The step budget for this run is used up - do not call any more tools. In the same language I used, " +
+        "tell me in a few sentences what you actually got done (using the tool results above), what is still open if " +
+        "anything, and where I find the result. Do not announce further actions.",
+      metadata: internalPromptMetadata("iteration_limit_wrap_up"),
+    };
+    await this.conversation.addMessage(prompt);
+    this.history.add(prompt, "iteration_limit_wrap_up_prompt");
+    emit("internal_instruction", "Schrittbudget aufgebraucht - fasse das Ergebnis zusammen...", {
+      kind: "iteration_limit_wrap_up",
+    });
+
+    try {
+      const result = await this.provider.generate(buildMessages("full"), {
+        maxTokens: Math.min(maxOutputTokens, 2000),
+        ...(tools && tools.length > 0 ? { tools } : {}),
+        signal: this.abortController?.signal,
+      });
+      // A model that ignores the instruction and calls a tool anyway: keep only its prose.
+      const markerAt = result.content.indexOf("[TOOL:");
+      const text = (markerAt >= 0 ? result.content.slice(0, markerAt) : result.content).trim();
+      if (!text) return undefined;
+
+      const metadata: Record<string, unknown> = { llmOnly: true };
+      if (localMessageId) metadata.localMessageId = localMessageId;
+      const assistant: LLMMessage = { role: "assistant", content: text, metadata };
+      await this.conversation.addMessage(assistant);
+      this.history.add(assistant);
+      return text;
+    } catch (error) {
+      this.logger.warn("Iteration-limit wrap-up failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
   }
 
   /**
