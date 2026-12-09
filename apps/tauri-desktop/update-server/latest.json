@@ -1,11 +1,11 @@
 {
-  "version": "1.0.34",
-  "notes": "Chatterbox: unvollstaendige Python-Umgebung wird erkannt, Button 'Umgebung einrichten' installiert PyTorch + Chatterbox",
-  "pub_date": "2026-12-09T13:56:04Z",
+  "version": "1.0.35",
+  "notes": "Fernzugriff vom Handy: Sprachmodus unterwegs ueber Tailscale (HTTPS), als App auf dem Startbildschirm installierbar",
+  "pub_date": "2026-12-09T14:54:03Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFVCQlVhbWg1ZElPb0pIVVVIWkl3MjdIZFNGZHNSU3JEYWZieGRMY25uZ2pKNGNnY1dvRHZUL0JSZVU5YmY3YlZPRXM5cGFHVURrNE5kVkhuUDZFYkFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODI0NTY0CWZpbGU6RHVjS0kgTm9kZV8xLjAuMzRfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zNApiUE1wMm1YMTJZdjVOeG41RkRaMVhVWHhRVm5iUTNwdWl5THNlQVZmcEZkNDVPYTAvNm1rV0lKN21yVW41clRmalB3cy9FdHZ0RStqeWIxWmpqbkhCdz09Cg==",
-      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.34_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSjJaZHJ5WVhGOFNyUHdlVlNBc0pHb0ZONjNPMDVHQmlVckt1dHZXVGhGdEhZdHlBTDNtbTFlWnd5TWd2L21XM01WNVJXVEdocG5DZ090ZzIvTW5pYmxoanY0eVZZeUE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODI4MDQzCWZpbGU6RHVjS0kgTm9kZV8xLjAuMzVfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMC4zNQoxa1FYbGphdVd6VzVXNnc2V2tvRHZRMitzc1JlWTBXTUZuQWVyV25ZV0EvMHdjVWFwSldGZWRjOWJkdVF3d2h6TUlad2E5T0kyVFlnVERHU2lMZ2REZz09Cg==",
+      "url": "https://ducki.cloud/updates/desktop/DucKI-Node_1.0.35_x64-setup.exe"
     }
   }
 }
